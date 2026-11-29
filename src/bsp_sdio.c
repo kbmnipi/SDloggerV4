@@ -4,13 +4,24 @@
  * Тактирование SDIOCLK = PLL48CK 48 МГц (PLLQ = 7, main.c), SDIO_CK = 48 / (0 + 2)
  * = 24 МГц (Docs/01 §2, Docs/03 §2).
  *
- * Приоритеты (Docs/03 §1): DMA-приоритет SDIO = MEDIUM, т.е. строго ниже
- * SPI1_RX/SPI1_TX (VERY_HIGH); прерывания SDIO/DMA2_Stream6 — самый низкий
- * NVIC-приоритет (7), чтобы запись на карту никогда не задерживала захват
- * датчика (EXTI INT1 = 6, SPI1_RX DMA = 5).
+ * Приоритеты (Docs/03 §1): приоритет самого DMA-потока SDIO = MEDIUM, т.е.
+ * строго ниже SPI1_RX/SPI1_TX (VERY_HIGH) — это про арбитраж DMA2, а не про
+ * NVIC. В NVIC прерывание завершения потока обязано быть ВЫШЕ прерывания
+ * самой SDIO-шины (ниже числом): транзакцию доводит до READY колбэк DMA
+ * (SD_DMATransmitCplt -> SD_EndTransfer -> HAL_SD_TxCpltCallback), и TC
+ * потока не должен ждать разбора SDIO-флагов, иначе HAL_SD_GetCardState() и
+ * следующая запись стартуют с джиттером (аудит SDIO, M1):
+ *   DMA2_Stream6 = 5, SDIO = 6.
+ * Захват датчика от этого не страдает: SPI1_RX (DMA2_Stream0) тоже 5, а при
+ * равном приоритете NVIC решает номер вектора — 56 (DMA2_Stream0_IRQn) <
+ * 69 (DMA2_Stream6_IRQn), т.е. вычитка FIFO выбирается первой; EXTI INT1 = 6
+ * и SDIO = 6 — тоже равны, и там EXTI выигрывает по номеру 23 < 49
+ * (номера векторов — stm32f405xx.h, IRQn_Type).
  */
 
 #include "bsp_sdio.h"
+
+#include "bsp_uart.h"
 
 /* PC8..PC11 = D0..D3, PC12 = CK, PD2 = CMD, всё AF12 (Docs/01 §2) */
 #define SDIO_GPIO_PORT GPIOC
@@ -33,9 +44,12 @@
 #define SDIO_DMA_CHANNEL DMA_CHANNEL_4
 #define SDIO_DMA_PRIORITY DMA_PRIORITY_MEDIUM
 
-/* Самый низкий NVIC-приоритет: захват датчика имеет приоритет выше */
-#define SDIO_IRQn_PRIORITY 7u
-#define SDIO_DMA_IRQn_PRIORITY 7u
+/* NVIC (аудит SDIO): TC потока (5) обязан быть выше прерывания самой SDIO-шины
+   (6) — транзакцию доводит до READY колбэк DMA. Захват датчика не затыкается:
+   SPI1_RX = 5 (тот же уровень, победа по номеру вектора), EXTI INT1 = 6 (тот же
+   уровень, что SDIO, победа по номеру вектора). См. комментарий файла выше. */
+#define SDIO_IRQn_PRIORITY 6u
+#define SDIO_DMA_IRQn_PRIORITY 5u
 
 /* Таймаут ожидания конца DMA-транзакции (Docs/03 §2: до 450 мс на блок) */
 #define SDIO_XFER_TIMEOUT_MS 1000u
@@ -172,6 +186,8 @@ void HAL_SD_AbortCallback(SD_HandleTypeDef *hsd)
 bool bsp_sdio_init(void)
 {
     GPIO_InitTypeDef cd = {0};
+    HAL_StatusTypeDef status;
+    bool card_present;
 
     if (g_sdio_ready) {
         return true;
@@ -193,7 +209,15 @@ bool bsp_sdio_init(void)
     cd.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(SDIO_CD_PORT, &cd);
 
-    if (HAL_GPIO_ReadPin(SDIO_CD_PORT, SDIO_CD_PIN) == GPIO_PIN_RESET) {
+    card_present = (HAL_GPIO_ReadPin(SDIO_CD_PORT, SDIO_CD_PIN) == GPIO_PIN_SET);
+
+    /* Уровень PA8 печатается первым: это единственный способ отличить
+       «карты нет / полярность CD не та» (Docs/01 §2, открытый вопрос D2) от
+       «SDIO/HAL не поднялся». Без этой строки оба сбоя выглядят одинаково:
+       [BOOT] ERR: SDIO init failed */
+    bsp_uart_printf("[SDIO] Card detect PA8: %s\r\n", card_present ? "HIGH" : "LOW");
+
+    if (!card_present) {
         return false; /* карты нет: быстрый отказ, таймаутная лесенка не тратится */
     }
 
@@ -209,21 +233,47 @@ bool bsp_sdio_init(void)
     g_hsd.Init.HardwareFlowControl = SDIO_HARDWARE_FLOW_CONTROL_DISABLE;
     g_hsd.Init.ClockDiv = SDIO_CLOCK_DIV;
 
+    /* Print ДО HAL_SD_Init: подтверждает, что до инициализации карты реально
+       дошло, и что HAL_SD_MspInit() будет вызван. MspInit вызывается только
+       при State == RESET (stm32f4xx_hal_sd.c:352-374); HAL_SD_STATE_RESET == 0,
+       так что на первом заходе тут обязано быть 0. Не-ноль = MspInit (пины
+       PC8..PC12/PD2, DMA2 Stream6/CH4, NVIC) молча не выполняется. */
+    bsp_uart_printf("[SDIO] Calling HAL_SD_Init (State: %u, ClockDiv: %u)\r\n",
+                    (unsigned int)g_hsd.State, (unsigned int)g_hsd.Init.ClockDiv);
+
     /* HAL_SD_Init() вызывает HAL_SD_MspInit(): пины, DMA2 Stream6/CH4, NVIC.
-       Внутри: CMD0/8/ACMD41/CMD2/CMD3/CMD9/CMD10/CMD7 на 400 кГц + CSD/CID. */
-    if (HAL_SD_Init(&g_hsd) != HAL_OK) {
+       Внутри: CMD0/8/ACMD41/CMD2/CMD3/CMD9/CMD10/CMD7 на 400 кГц + CSD/CID.
+       ErrorCode — маска SDMMC_ERROR_* (stm32f4xx_ll_sdmmc.h:132..166):
+       0x1 = CMD_CRC_FAIL, 0x4 = CMD_RSP_TIMEOUT (карта молчит на CMD0/CMD8/ACMD41),
+       0x8 = DATA_TIMEOUT, 0x2000 = ILLEGAL_CMD,
+       0x1000000 = INVALID_VOLTRANGE (OCR/ACMD41), 0x80000000 = TIMEOUT. */
+    status = HAL_SD_Init(&g_hsd);
+    if (status != HAL_OK) {
+        bsp_uart_printf("[SDIO] HAL_SD_Init failed. Status: %d, ErrorCode: 0x%X\r\n",
+                        (int)status, (unsigned int)g_hsd.ErrorCode);
         return false;
     }
     if (g_sdio_msp_error) {
+        /* MspInit отработал, но HAL_DMA_Init() на потоке SDIO не прошёл:
+           сама лесенка CMD0..CMD7 это не останавливает (DMA в init не
+           участвует), поэтому виден только по этому флагу */
+        bsp_uart_printf("[SDIO] HAL_SD_MspInit: HAL_DMA_Init failed. ErrorCode: 0x%X\r\n",
+                        (unsigned int)g_hsd.ErrorCode);
         return false;
     }
 
     /* CMD6 (BUS_WIDTH[3:2] = 01) + перенастройка SDIO на 4 бит и 24 МГц */
-    if (HAL_SD_ConfigWideBusOperation(&g_hsd, SDIO_BUS_WIDE_4B) != HAL_OK) {
+    status = HAL_SD_ConfigWideBusOperation(&g_hsd, SDIO_BUS_WIDE_4B);
+    if (status != HAL_OK) {
+        bsp_uart_printf("[SDIO] WideBus failed. Status: %d, ErrorCode: 0x%X\r\n",
+                        (int)status, (unsigned int)g_hsd.ErrorCode);
         return false;
     }
 
     g_sdio_ready = true;
+
+    bsp_uart_printf("[SDIO] OK: 4-bit, 24 MHz, ErrorCode: 0x%X\r\n",
+                    (unsigned int)g_hsd.ErrorCode);
 
     return true;
 }
