@@ -126,15 +126,22 @@ static bool capture_quiesce_stream(DMA_HandleTypeDef *hdma, uint32_t flags)
 
 /**
  * Освободить SPI1->DR от остатков предыдущей транзакции (Docs/02 §4 п.1).
- * Чтение DR снимает RXNE; чтение SR + DR снимает OVR (RM0090).
+ *
+ * Порядок обращений СТРОГО SR -> DR, именно в такой последовательности RM0090
+ * снимает OVR («cleared by a software sequence (an additional read) of the
+ * SPI_SR register, followed by a read of the SPI_DR register»); чтение DR
+ * снимает RXNE. Макрос HAL __HAL_SPI_CLEAR_OVRFLAG делает наоборот, DR -> SR
+ * (stm32f4xx_hal_spi.h:430-434), поэтому на HAL-сброс здесь не полагаемся
+ * вовсе (аудит M1, W-2). Оба обращения volatile-указатели, порядок между ними
+ * компилятор переставить не вправе.
  */
 static void capture_flush_spi_rx(void)
 {
     uint32_t guard = 0u;
 
     while (((SPI1->SR & SPI_FLAG_RXNE) != 0u) || ((SPI1->SR & SPI_FLAG_OVR) != 0u)) {
-        (void)SPI1->SR;
-        (void)SPI1->DR;
+        (void)SPI1->SR; /* 1-е: SR — первая половина сброса OVR (RM0090) */
+        (void)SPI1->DR; /* 2-е: DR — снимает RXNE и завершает сброс OVR  */
         if (++guard >= 8u) {
             break;
         }
@@ -303,8 +310,9 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
     g_dma_done = false;
 
     /* Docs/02 §4 п.4: CS = 0 и командный байт. HAL_SPI_Transmit() в
-       2-проводном режиме сам читает SR+DR в конце, т.е. оставляет RXNE/OVR
-       сброшенными. */
+       2-проводном режиме сам гасит RXNE/OVR, но его макрос читает DR -> SR —
+       наоборот относительно RM0090 (см. capture_flush_spi_rx), поэтому после
+       командного байта флешим SR -> DR сами (аудит M1, W-2). */
     drv_bmi160_cs_write(true);
     if (HAL_SPI_Transmit(hspi, &cmd, 1u, CAPTURE_SPI_TIMEOUT_MS) != HAL_OK) {
         drv_bmi160_cs_write(false);
@@ -313,6 +321,13 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
         capture_fail();
         return false;
     }
+
+    /* W-2 (аудит M1): командный байт 0xA4 сам по себе тактирует ОДИН ответный
+       байт датчика — он оседает в SPI1 RX (RXNE, при спешке и OVR). Если его
+       не выгрести, он станет spi_rx_buf[0] и сдвинет весь пакет на байт:
+       парсер увидит мусор в заголовке. Окно CS = 0 это не трогает — чтение
+       приёмного регистра SPI не вычитывает FIFO датчика. */
+    capture_flush_spi_rx();
 
     /* CRITICAL FIX (M0 hardening): незакрытый pending-бит NVIC или старый
        TCIF0 потока 0 от прошлой транзакции выстрелили бы прерыванием в первые

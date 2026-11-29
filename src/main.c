@@ -21,8 +21,10 @@
  *   13) tim2_10ms_init()           — TIM2 флаг страховочного опроса каждые 10 мс
  *                                    (Docs/01 §3, Docs/02 §4 "страховка")
  *   14) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
- *   15) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
- *   16) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
+ *   15) bsp_iwdg_init()            — IWDG ~2 с: зависание = сброс (Docs/05 §2, аудит W-10);
+ *                                    сбой init — [BOOT] WARN, не фатален и не молчалив
+ *   16) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
+ *   17) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
  *
  * Настольный тест (контейнер VLOG пока НЕ делается): TEST.BIN открывается на
  * FA_CREATE_ALWAYS|FA_WRITE, в него пишется ОДИН блок 4096 байт из D1 SRAM
@@ -63,6 +65,7 @@
 
 #include "drv_bmi160.h"
 #include "bsp_capture.h"
+#include "bsp_iwdg.h"
 #include "bsp_sdio.h"
 #include "bsp_uart.h"
 #include "log_ring.h"
@@ -78,6 +81,14 @@
 #define ERROR_FLASH_ON_MS 200u
 #define ERROR_FLASH_OFF_MS 200u
 #define ERROR_CYCLE_MS 3000u
+
+/* Кормление watchdog внутри цикла вспышек ошибки (Docs/05 §2, аудит M1 W-10):
+   хвост цикла у кода 1 = 3000 - 400 = 2600 с лишним миллисекунд — длиннее
+   таймаута IWDG ~2 с. Без чанков мигающий прибор молча перезапускался бы на
+   каждом цикле ошибки. Вспышка — НЕ зависание: это штатная индикация по
+   Docs/06 §3, она обязана продолжаться бесконечно, поэтому watchdog кормится
+   дробными паузами не длиннее этого чанка. */
+#define IWDG_BLINK_CHUNK_MS 500u
 
 /* Быстрые вспышки подтверждения: карта смонтирована / тест записи пройден */
 #define MOUNT_OK_FLASHES 3u
@@ -99,11 +110,16 @@
    Docs/03 §1); проверка буфера в lib/FatFs/diskio.c иначе вернёт RES_PARERR */
 static uint8_t test_block[TEST_WRITE_BYTES] __attribute__((section(".d1ram"), aligned(4)));
 
-/* Контекст тома FatFs: FATFS и FIL содержат по секторному буферу 512 Б,
-   поэтому стоят статическими в .bss (D1 SRAM), а не в CCM и не на стеке
-   (Docs/01 §5) */
-static FATFS fs;
-static FIL test_file;
+/* Контекст тома FatFs: FATFS и FIL содержат по секторному буферу 512 Б и
+   участвуют в DMA-путях чтения/записи (fs.win при f_mount/FAT, test_file.buf
+   при доменных и недостроенных секторах), поэтому Docs/01 §5 требует их в
+   D1 SRAM ЯВНО. .d1ram вместо прежнего простого static в .bss: физически они
+   и так стояли в D1 (аудит M1, map: fs @0x2000073C), но теперь их размещение
+   покрывается ASSERT линковщика (ld:206-207 ловят выход за D1 на сборке, а не
+  _RES_PARERR в рантайме) и обнулением стартовым циклом _sbss.._ebss
+   (_ebss = _ed1ram, тот же растянутый диапазон). */
+static FATFS fs __attribute__((section(".d1ram"), aligned(4)));
+static FIL test_file __attribute__((section(".d1ram"), aligned(4)));
 
 /* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
@@ -132,14 +148,33 @@ extern uint32_t _eccmram;
  */
 static void fault_blink_code(uint32_t flash_count)
 {
+    uint32_t rest;
+
     while (1) {
+        /* Каждая итерация начинается с кормления: watchdog запущен (IWDG
+           включается до test-записи) или ещё не запущен (feed безвреден) —
+           цикл обязан мигать вечно по Docs/06 §3, а не уходить в reset. */
+        bsp_iwdg_feed();
+
         for (uint32_t i = 0u; i < flash_count; i++) {
             HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
             HAL_Delay(ERROR_FLASH_ON_MS);
             HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
             HAL_Delay(ERROR_FLASH_OFF_MS);
         }
-        HAL_Delay(ERROR_CYCLE_MS - (flash_count * (ERROR_FLASH_ON_MS + ERROR_FLASH_OFF_MS)));
+
+        bsp_iwdg_feed();
+
+        /* Длинная пауза до конца цикла дробится чанками: ни один интервал
+           без кормления не превышает IWDG_BLINK_CHUNK_MS (см. define выше). */
+        rest = ERROR_CYCLE_MS - (flash_count * (ERROR_FLASH_ON_MS + ERROR_FLASH_OFF_MS));
+        while (rest > 0u) {
+            uint32_t chunk = (rest > IWDG_BLINK_CHUNK_MS) ? IWDG_BLINK_CHUNK_MS : rest;
+
+            HAL_Delay(chunk);
+            rest -= chunk;
+            bsp_iwdg_feed();
+        }
     }
 }
 
@@ -327,8 +362,22 @@ int main(void)
         fault_blink_code1();
     }
 
+    /* IWDG запускается непосредственно перед самой долгой и рискованной фазой
+       BOOT — инициализацией карты (лесенка CMD0..CMD7 с таймаутами, Docs/03 §2):
+       с этой строки любой зависший этап заканчивается аппаратным сбросом за
+       ~2 с (Docs/05 §2, аудит M1 W-10). Сбой init не молчит ([BOOT] WARN +
+       счётчик) и не фатален: самодиагностика Docs/06 §2 покрывает датчик/
+       карту/питание, но не watchdog. После bsp_iwdg_init() feed() обязателен
+       на каждой длинной фазе: ни один штатный этап не должен превышать
+       таймаут. */
+    bsp_iwdg_init();
+    if (!bsp_iwdg_ready()) {
+        bsp_uart_printf("[BOOT] WARN: IWDG init failed\r\n");
+    }
+
     /* SDIO 4-bit + DMA2 Stream6/CH4 (Docs/03 §1-2), код 2 при любой проблеме
        с картой (Docs/06 §3) */
+    bsp_iwdg_feed();
     if (!bsp_sdio_init()) {
         bsp_uart_printf("[BOOT] ERR: SDIO init failed\r\n");
         fault_blink_code2();
@@ -337,6 +386,7 @@ int main(void)
     /* f_mount(&fs, "", 1): третий аргумент 1 = монтировать том сразу, т.е.
        читать MBR/BOOT-сектор прямо здесь. Путь "" = логический диск 0
        (_VOLUMES = 1, ffconf.h) */
+    bsp_iwdg_feed();
     fr = f_mount(&fs, "", 1u);
     if (fr != FR_OK) {
         bsp_uart_printf("[BOOT] ERR: f_mount failed (%u)\r\n", (unsigned int)fr);
@@ -347,6 +397,7 @@ int main(void)
 
     /* 3 быстрые вспышки PB2 — карта смонтирована (Docs/06 §2: штатно IDLE
        мигает раз в 2.5 с, но состояние кнопки PC13 появляется позже) */
+    bsp_iwdg_feed();
     for (uint32_t i = 0u; i < MOUNT_OK_FLASHES; i++) {
         HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
         HAL_Delay(OK_FLASH_MS);
@@ -361,6 +412,7 @@ int main(void)
 
     /* FA_CREATE_ALWAYS = создать заново (или стереть старый TEST.BIN),
        FA_WRITE = запись. Имя 8.3 — _USE_LFN = 0 в ffconf.h */
+    bsp_iwdg_feed();
     fr = f_open(&test_file, TEST_FILE_NAME, FA_CREATE_ALWAYS | FA_WRITE);
     if (fr != FR_OK) {
         bsp_uart_printf("[TEST] ERR: f_open failed (%u)\r\n", (unsigned int)fr);
@@ -371,6 +423,7 @@ int main(void)
        (Docs/03 §2). Файл начинается с границы кластера (кластер 32 КБ), поэтому
        FatFs не дробит этот запрос */
     bw = 0u;
+    bsp_iwdg_feed();
     fr = f_write(&test_file, test_block, TEST_WRITE_BYTES, &bw);
     if (fr != FR_OK || bw != (UINT)TEST_WRITE_BYTES) {
         bsp_uart_printf("[TEST] ERR: f_write failed (%u, bytes=%u)\r\n", (unsigned int)fr,
@@ -383,6 +436,7 @@ int main(void)
 
     /* f_sync — добить данные из окна FatFs на карту, f_close — дописать FAT/DIR.
        Обе проверяются: молчаливая потеря данных на этом тесте недопустима */
+    bsp_iwdg_feed();
     fr = f_sync(&test_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[TEST] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
@@ -390,6 +444,7 @@ int main(void)
         fault_blink_code(4u);
     }
 
+    bsp_iwdg_feed();
     fr = f_close(&test_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[TEST] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
@@ -400,6 +455,7 @@ int main(void)
     bsp_uart_printf("[TEST] File write OK\r\n");
 
     /* 4 быстрые вспышки PB2 — путь записи пройден полностью */
+    bsp_iwdg_feed();
     for (uint32_t i = 0u; i < TEST_OK_FLASHES; i++) {
         HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
         HAL_Delay(OK_FLASH_MS);
@@ -416,6 +472,12 @@ int main(void)
        захвата от линкерского --gc-sections. --- */
     while (1) {
         bool need_capture;
+
+        /* Кормление watchdog на каждой итерации рабочего цикла (Docs/05 §2,
+           аудит M1 W-10): итерация конечна (вычитка ≤252 Б, разбор ≤36 фреймов,
+           WARN-лог ~11 мс), значит живой цикл всегда успевает в таймаут ~2 с,
+           а зависание — сброс. */
+        bsp_iwdg_feed();
 
         /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
            INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий

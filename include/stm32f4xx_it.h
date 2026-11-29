@@ -14,6 +14,13 @@ extern "C" {
 /** SysTick 1 мс — обязателен, иначе HAL_Delay() зависнет намертво. */
 void SysTick_Handler(void);
 
+/**
+ * HardFault: прерывания выключены, PB2 горит постоянно (= крах), вечная петля;
+ * при запущенном IWDG завершается сбросом (аудит M1, W-10). Подробности —
+ * в комментарии обработчика (src/stm32f4xx_it.c).
+ */
+void HardFault_Handler(void);
+
 /** Фронт INT1 датчика (PB5, порог FIFO FWM) — выставляется из EXTI9_5_IRQHandler. */
 extern volatile bool g_int1_triggered;
 

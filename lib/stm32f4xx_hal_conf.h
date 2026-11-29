@@ -41,8 +41,8 @@
 /**
   * @brief This is the list of modules to be used in the HAL driver 
   *
-  * Включены ТОЛЬКО модули проекта (аудит M1, V8): GPIO, DMA, SPI, SD, UART,
-  * RCC, PWR, CORTEX, FLASH. Остальные выключены — PlatformIO компилирует весь
+  * Включены ТОЛЬКО модули проекта (аудит M1, V8; W-10): GPIO, DMA, SPI, SD,
+  * UART, RCC, PWR, CORTEX, FLASH, IWDG. Остальные выключены — PlatformIO компилирует весь
   * каталог Drivers/.../Src, и раньше в сборку попадали ETH, MMC, USB (PCD/HCD),
   * I2C/SMBUS, LTDC, CRYP и прочее: время сборки и поверхность случайных
   * ссылок вместо девяти нужных драйверов. --gc-sections вычищал их из образа,
@@ -73,7 +73,7 @@
 /* #define HAL_I2C_MODULE_ENABLED */
 /* #define HAL_SMBUS_MODULE_ENABLED */
 /* #define HAL_I2S_MODULE_ENABLED */
-/* #define HAL_IWDG_MODULE_ENABLED */
+#define HAL_IWDG_MODULE_ENABLED  /* W-10 (аудит M1): IWDG — src/bsp_iwdg.c */
 /* #define HAL_LTDC_MODULE_ENABLED */
 /* #define HAL_DSI_MODULE_ENABLED */
 #define HAL_PWR_MODULE_ENABLED
@@ -109,6 +109,14 @@
 #if !defined  (HSE_VALUE) 
   #define HSE_VALUE              25000000U /*!< Value of the External oscillator in Hz */
 #endif /* HSE_VALUE */
+
+/* SDloggerV4 (аудит M1, W-12): кварц платы ровно 8 МГц (Docs/01 §1, §3).
+   Шаблонный fallback 25000000U — ловушка: если сборка потеряет
+   -DHSE_VALUE=8000000 из platformio.ini, PLL/SysTick/SDIO будут молча
+   пересчитаны от 25 МГц. Единственная безопасная реакция — падение сборки. */
+#if !defined(HSE_VALUE) || (HSE_VALUE != 8000000UL)
+#error "HSE_VALUE must be exactly 8000000 (Docs/01 §3). Check -DHSE_VALUE in platformio.ini."
+#endif
 
 #if !defined  (HSE_STARTUP_TIMEOUT)
   #define HSE_STARTUP_TIMEOUT    100U      /*!< Time out for HSE start up, in ms */

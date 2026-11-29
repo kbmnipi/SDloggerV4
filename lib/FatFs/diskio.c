@@ -194,11 +194,16 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count)
         }
     }
 
-    /* Все попытки исчерпаны: срыв транзакции с перепривязкой DMA-потока и
-       L1 (Docs/03 §2) — полный перезапуск инициализации карты. Вызов
+    /* Все попытки исчерпаны. Повторный abort НЕ нужен (аудит M1, W-15):
+       каждая неудачная sd_write_once() уже сорвала транзакцию и перепривязала
+       DMA-поток — при сбое HAL_SD_WriteBlocks_DMA() и при таймауте
+       wait_card_transfer() напрямую (bsp_sdio_abort_recover), при сбое
+       bsp_sdio_wait_transfer() — внутри него. Второй abort_recover() только
+       повторно прогнал бы HAL_SD_MspInit() по уже READY-потоку.
+       Далее L1 (Docs/03 §2) — полный перезапуск инициализации карты через
+       bsp_sdio_reinit(), который начинается с HAL_SD_DeInit(). Вызов
        bsp_sdio_init() «напрямую» ничего не делал: идемпотентный guard
        g_sdio_ready возвращал true сразу, и «переинициализация» была пустой */
-    (void)bsp_sdio_abort_recover();
     bsp_sdio_reinit();
 
     return RES_ERROR;
