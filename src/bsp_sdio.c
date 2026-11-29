@@ -292,7 +292,7 @@ bool bsp_sdio_init(void)
        SDIO_ReadFIFO(), поэтому Alignment потока DMA2_Stream6 на этот шаг
        влиять не может. Решающий факт: цикл SD_FindSCR выходит по любому из
        RXOVERR|DCRCFAIL|DTIMEOUT (stm32f4xx_hal_sd.c:3139) и объявляет
-       HAL_SD_ERROR_DATA_TIMEOUT, если флаг залилcя от РАННИХ фаз: CMD9/CMD10
+        HAL_SD_ERROR_DATA_TIMEOUT, если флаг залился от РАННИХ фаз: CMD9/CMD10
        (CSD/CID) читаются SDMMC_GetCmdResp2(), которая снимает только
        SDIO_STATIC_CMD_FLAGS, т.е. командные биты (stm32f4xx_ll_sdmmc.c:1359),
        а дата-флаги остаются висеть в STA. Без очистки залипший DTIMEOUT даёт
