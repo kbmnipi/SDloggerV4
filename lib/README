@@ -1,46 +1,25 @@
-
-This directory is intended for project specific (private) libraries.
-PlatformIO will compile them to static libraries and link into the executable file.
-
-The source code of each library should be placed in a separate directory
-("lib/your_library_name/[Code]").
-
-For example, see the structure of the following example libraries `Foo` and `Bar`:
-
-|--lib
-|  |
-|  |--Bar
-|  |  |--docs
-|  |  |--examples
-|  |  |--src
-|  |     |- Bar.c
-|  |     |- Bar.h
-|  |  |- library.json (optional. for custom build options, etc) https://docs.platformio.org/page/librarymanager/config.html
-|  |
-|  |--Foo
-|  |  |- Foo.c
-|  |  |- Foo.h
-|  |
-|  |- README --> THIS FILE
-|
-|- platformio.ini
-|--src
-   |- main.c
-
-Example contents of `src/main.c` using Foo and Bar:
-```
-#include <Foo.h>
-#include <Bar.h>
-
-int main (void)
-{
-  ...
-}
+Каталог `lib/` — сторонний код проекта, который держится в git под контролем
+(находка A35: прежний README был штатным шаблоном PlatformIO без проектного
+содержания).
 
 ```
+lib/
+├── FatFs/                    FatFs R0.12c (форк ST)  -> компилируется как библиотека
+│   ├── ff.c, ff.h            R0.12c: _FFCONF/_FATFS = 68300 (ffconf.h:26 <-> ff.h:22)
+│   ├── ffconf.h              конфигурация проекта; норматив опций — Docs/01 §4.3
+│   ├── diskio.c              ПРОЕКТНЫЙ файл (не вендорский): SDIO + таймауты + L0/L1
+│   ├── diskio.h, integer.h, license.txt, 00history.txt
+│   └── (option/ccsbcs.c в этом форке отсутствует; _CODE_PAGE = 850)
+└── stm32f4xx_hal_conf.h      проектная копия конфигурации HAL 1.28.3
+```
 
-The PlatformIO Library Dependency Finder will find automatically dependent
-libraries by scanning project source files.
-
-More information about PlatformIO Library Dependency Finder
-- https://docs.platformio.org/page/librarymanager/ldf.html
+Правила:
+* `lib/FatFs/` попадает в сборку через Library Dependency Finder (подкаталог =
+  библиотека). `lib/stm32f4xx_hal_conf.h` лежит **не в подкаталоге** и не
+  компилируется: путь к `lib/` добавляет `scripts/hal_config.py`, а
+  `board_build.stm32cube.custom_config_header = yes` запрещает платформе
+  генерировать свою копию (`Docs/01 §4.1`).
+* Обновление FatFs из upstream — только с повторной сверкой `ffconf.h` с
+  нормативной таблицей `Docs/01 §4.3` и с перечитыванием `Docs/03 §2`.
+* Таймауты и лестница восстановления записи нормированы `Docs/03 §2.4, §2.6`;
+  числа в `diskio.c` обязаны им соответствовать.

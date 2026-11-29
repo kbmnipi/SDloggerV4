@@ -1,11 +1,15 @@
+Каталог `test/` — зарезервирован, тестов нет (находка A35).
 
-This directory is intended for PlatformIO Test Runner and project tests.
+Приёмка этого проекта идёт не юнит-тестами на хосте, а этапами M0 / M1 / M2 по
+`Docs/05_firmware_flow.md §3` и измерениями из плана аудита (лог `DMA2_LISR`,
+замер пауз `CMD13`, тест 1000 блоков, обрыв питания на ходу + разбор
+`tools/vlog2csv.py`). Хостовые тесты не моделируют DMA2, SDIO и реальные паузы
+карты, поэтому вместо приёмки их использовать нельзя.
 
-Unit Testing is a software testing method by which individual units of
-source code, sets of one or more MCU program modules together with associated
-control data, usage procedures, and operating procedures, are tested to
-determine whether they are fit for use. Unit testing finds problems early
-in the development cycle.
+Если юнит-тесты всё же появятся, они имеют право покрывать только чистую логику
+без железа: `src/log_ring.c` (кольцо, seal-partial), `crc32_update()` после
+этапа D1.5, разбор заголовков FIFO по маске `& 0xFC` (`Docs/02 §4`) и валидацию
+заголовка блока (`Docs/04 §3.2`). Только C99, фиксированная точка, без `malloc`.
 
-More information about PlatformIO Unit Testing:
+Ссылка на методологию PlatformIO (для справки, не применяется в проекте):
 - https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
