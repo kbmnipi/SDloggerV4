@@ -6,6 +6,7 @@
 #define STM32F4XX_IT_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,10 @@ void HardFault_Handler(void);
 
 /** Фронт INT1 датчика (PB5, порог FIFO FWM) — выставляется из EXTI9_5_IRQHandler. */
 extern volatile bool g_int1_triggered;
+
+/** Число fronts INT1 (FWM) за сессию — считается в EXTI9_5_IRQHandler,
+ *  читается через bsp_capture_int1_count() (bsp_capture.h). */
+extern volatile uint32_t g_int1_count;
 
 /** Приём FIFO по SPI1_RX DMA завершён — выставляется из DMA2_Stream0_IRQHandler. */
 extern volatile bool g_dma_done;

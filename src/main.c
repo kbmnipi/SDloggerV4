@@ -503,12 +503,18 @@ int main(void)
 
             /* [RUN] ERR — только на ИЗМЕНЕНИЕ счётчика (стоп флуда): рост
                счётчика на каждой итерации печатался бы каждый цикл.
-               Код bsp_capture_last_error() говорит, ГДЕ именно сорвалось. */
+               Код bsp_capture_last_error() говорит, ГДЕ именно сорвалось;
+               INT1s: 0 = датчик не поднимает FWM (винят конфиг FIFO/INT),
+               >0 = прерывания есть, ломается путь запуска DMA/SPI;
+               FIFO: последний прочитанный FIFO_LENGTH (65535 = само чтение
+               0x22..0x23 сорвалось, 0 = FIFO пуст). */
             uint32_t current_err = bsp_capture_error_count();
             if (current_err != last_capture_err) {
-                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u\r\n",
+                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u, INT1s = %u, FIFO = %u\r\n",
                                 (unsigned int)current_err,
-                                (unsigned int)bsp_capture_last_error());
+                                (unsigned int)bsp_capture_last_error(),
+                                (unsigned int)bsp_capture_int1_count(),
+                                (unsigned int)bsp_capture_last_fifo_len());
                 last_capture_err = current_err;
             }
         }
@@ -524,12 +530,14 @@ int main(void)
 
             /* Сбой мог родиться в прерывании TC (разбор пакета, код 4/9) уже
                после проверки в блоке запуска — проверяем и здесь, по той же
-               схеме «только на изменение» */
+               схеме «только на изменение», с теми же диагностическими полями */
             uint32_t current_err = bsp_capture_error_count();
             if (current_err != last_capture_err) {
-                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u\r\n",
+                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u, INT1s = %u, FIFO = %u\r\n",
                                 (unsigned int)current_err,
-                                (unsigned int)bsp_capture_last_error());
+                                (unsigned int)bsp_capture_last_error(),
+                                (unsigned int)bsp_capture_int1_count(),
+                                (unsigned int)bsp_capture_last_fifo_len());
                 last_capture_err = current_err;
             }
         }

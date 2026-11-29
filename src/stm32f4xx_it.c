@@ -20,6 +20,13 @@ volatile bool g_int1_triggered;
 volatile bool g_dma_done;
 volatile bool g_tim2_poll_flag;
 
+/* Сколько РАЗ фронт INT1 вообще случилось (диагностика этапа M1): считается
+   в EXTI9_5_IRQHandler по флагам линии 5. 0 при реально растущем счётчике
+   ошибок захвата = датчик не поднимает FWM (конфиг FIFO/INT не прошёл или линия
+   PB5 не в том режиме); >0 = прерывания идут, ломается запуск DMA/SPI.
+   Наружу — bsp_capture_int1_count() (bsp_capture.c). */
+volatile uint32_t g_int1_count;
+
 /* Линия BMI160 INT1: PB5 = линия EXTI5 (EXTI_PR_PR5, Docs/01 §2) */
 #define IT_EXTI_INT1_LINE EXTI_PR_PR5
 
@@ -91,6 +98,7 @@ void EXTI9_5_IRQHandler(void)
     /* EXTI_PR: запись 1 в бит снимает флаг */
     if ((EXTI->PR & IT_EXTI_INT1_LINE) != 0u) {
         g_int1_triggered = true;
+        g_int1_count++;
         EXTI->PR = IT_EXTI_INT1_LINE;
     }
 }

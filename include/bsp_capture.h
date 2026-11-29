@@ -154,6 +154,20 @@ uint32_t bsp_capture_error_count(void);
 uint32_t bsp_capture_last_error(void);
 
 /**
+ * Последний прочитанный FIFO_LENGTH вычитки (байты). 65535 = SPI-чтение
+ * 0x22..0x23 сорвалось (sentinel), 0 = FIFO пуст на момент опроса.
+ */
+uint32_t bsp_capture_last_fifo_len(void);
+
+/**
+ * Число срабатываний INT1 (FWM) датчика за сессию (счётчик ведёт
+ * EXTI9_5_IRQHandler, g_int1_count в stm32f4xx_it.c). 0 при растущем
+ * счётчике ошибок = датчик не генерирует прерывания водоёма;
+ * >0 при тех же ошибках = ломается запуск DMA/SPI, а не датчик.
+ */
+uint32_t bsp_capture_int1_count(void);
+
+/**
  * Число вычиток, при которых FIFO датчика был почти полон (fifo_bytes >= 1015,
  * Docs/02 §4 п.3): SENSOR_OVR для заголовка блока VLOG (Docs/04 §3).
  */

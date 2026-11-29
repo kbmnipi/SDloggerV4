@@ -80,6 +80,13 @@ static volatile uint32_t g_capture_skip_frames;
    вопрос «сколько раз», код — на вопрос «почему именно». */
 static volatile uint32_t g_last_capture_error;
 
+/* Последний прочитанный FIFO_LENGTH (0x22..0x23) одной вычитки: ставится в
+   bsp_capture_start_dma() на КАЖДЫЙ заход, включая отказ SPI-чтения (там
+   лежит sentinel 0xFFFF = 65535) и нулевой FIFO. Диагностическая величина
+   для строки [RUN] ERR (FIFO = ...): различает «DMA стартует и падает» (FIFO живой)
+   от «датчик не отдаёт длину» (65535) и «FWM без данных» (0). */
+static volatile uint16_t g_capture_last_fifo_len;
+
 /* Коды capture_fail():
    1  — HAL_SPI_Transmit (командный байт 0xA4, CS = 0) не прошёл (timeout)
    2  — HAL_DMA_Start_IT отказал (RX- или TX-поток: HAL_BUSY/HAL_ERROR)
@@ -136,6 +143,12 @@ void bsp_capture_error_raise(void)
  * Наш DMA2_Stream0_IRQHandler снимает флаги сам и НЕ вызывает HAL_DMA_IRQHandler(),
  * поэтому hdma->State сбрасывается здесь явно — иначе HAL_DMA_Start_IT()
  * навсегда вернёт HAL_ERROR после первой вычитки.
+ * Lock сбрасывается по той же причине: HAL 1.28.3 HAL_DMA_Start_IT()
+ * (stm32f4xx_hal_dma.c:462) ставит __HAL_LOCK и снимает его только в ветке
+ * HAL_BUSY (492) — на УСПЕШНОМ старте Lock остаётся HAL_LOCKED до конца
+ * навсегда, разблокировка обычно делает HAL_DMA_IRQHandler() через колбэк,
+ * а мы его обходим. Без hdma->Lock = HAL_UNLOCKED второй же HAL_DMA_Start_IT()
+ * возвращает HAL_BUSY по __HAL_LOCK (code 2) ещё до проверки State.
  */
 static bool capture_quiesce_stream(DMA_HandleTypeDef *hdma, uint32_t flags)
 {
@@ -152,6 +165,7 @@ static bool capture_quiesce_stream(DMA_HandleTypeDef *hdma, uint32_t flags)
 
     hdma->ErrorCode = HAL_DMA_ERROR_NONE;
     hdma->State = HAL_DMA_STATE_READY;
+    hdma->Lock = HAL_UNLOCKED;
 
     return true;
 }
@@ -313,6 +327,8 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
 
     /* Docs/02 §4 п.2: динамика FIFO читается каждый заход заново */
     fifo_bytes = drv_bmi160_get_fifo_length();
+    g_capture_last_fifo_len = fifo_bytes; /* диагностический слепок: и 0xFFFF,
+                                             и 0 — наружу через getter */
     if (fifo_bytes == BMI160_FIFO_LENGTH_SPI_ERROR) {
         /* 0xFFFF: линия SPI1 сдохла — вычитку не запускаем, но сбой засчитан
            (запрет тихих отказов), а не проигнорирован */
@@ -512,6 +528,20 @@ uint32_t bsp_capture_error_count(void)
 uint32_t bsp_capture_last_error(void)
 {
     return g_last_capture_error;
+}
+
+uint32_t bsp_capture_last_fifo_len(void)
+{
+    return (uint32_t)g_capture_last_fifo_len;
+}
+
+uint32_t bsp_capture_int1_count(void)
+{
+    /* Счётчик поднимает EXTI9_5_IRQHandler (stm32f4xx_it.c) при каждом
+       срабатывании линии INT1/FWM — «видит ли модуль вообще прерывания
+       датчика». 0 при растущем счётчике ошибок = датчик/FIFO конфигурация
+       молчат; >0 = прерывания есть, ломается путь запуска DMA/SPI. */
+    return g_int1_count;
 }
 
 uint32_t bsp_capture_sensor_ovr_count(void)
