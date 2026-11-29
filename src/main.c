@@ -18,24 +18,42 @@
  *   10) drv_bmi160_configure_fifo()— FIFO watermark 56 Б, FWM -> INT1 (Docs/02 §3)
  *   11) bsp_capture_dma_init()     — DMA2 Stream0/CH3 RX + Stream3/CH3 TX (Docs/03 §1)
  *   12) bsp_capture_exti_init()    — PB5 EXTI, приоритет 6
- *   13) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
- *   14) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
- *   15) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
+ *   13) tim2_10ms_init()           — TIM2 флаг страховочного опроса каждые 10 мс
+ *                                    (Docs/01 §3, Docs/02 §4 "страховка")
+ *   14) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
+ *   15) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
+ *   16) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
  *
  * Настольный тест (контейнер VLOG пока НЕ делается): TEST.BIN открывается на
  * FA_CREATE_ALWAYS|FA_WRITE, в него пишется ОДИН блок 4096 байт из D1 SRAM
  * (16 байт заголовка заполнены 0xAA, далее сквозной счётчик), далее f_sync +
  * f_close, 4 быстрые вспышки PB2. После теста запускается цикл захвата
- * датчика (INT1 -> FIFO_LENGTH -> DMA-вычитка -> разбор -> кольцо,
- * Docs/05 §2): он же не даёт линкеру --gc-sections выбросить код захвата.
+ * датчика (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
+ *   INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(spi_rx_buf):
+ *   Quiesce -> FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX;
+ *   разбор фреймов и складывание в кольцо — В прерывании завершения DMA
+ *   (bsp_capture_parse_last_packet), главный цикл только перезапускает вычитку.
+ * Этот цикл так же удерживает весь путь захвата от линкерского --gc-sections.
  *
  * Индикация (Docs/06_error.md):
  *   карта смонтирована  -> 3 быстрые вспышки PB2
  *   тест записи пройден  -> 4 быстрые вспышки PB2, затем остановка
  *   код 1 (1 вспышка/3 с) -> нет ответа от акселерометра либо сбой SPI1/DMA2
- *   код 2 (2 вспышки/3 с) -> SDIO не поднялся, f_mount с ошибкой либо сбой
- *                             тестовой записи (Docs/06 §3 код 4 по смыслу —
- *                             кода 4 в настольном тесте ещё нет)
+ *                             на этапе инициализации (BOOT)
+ *   код 2 (2 вспышки/3 с) -> сбой BOOT по карте: SDIO не поднялся либо f_mount
+ *                             с ошибкой (Docs/06 §2 п.2, §3)
+ *   код 4 (4 вспышки/3 с) -> сбой записи во время работы: f_write, f_sync или
+ *                             f_close вернули ошибку (Docs/06 §3, код 4)
+ *
+ *   ВНИМАНИЕ: «4 быстрые вспышки» (успех настольного теста, 100 мс вспышка/пауза)
+ *   и «код 4» (4 вспышки по 200 мс + пауза до конца цикла 3 с) различаются только
+ *   таймингом. Когда придёт контейнер VLOG, рисунок успеха обязан быть переделан,
+ *   чтобы четыре вспышки нельзя было принять за ошибку записи.
+ *
+ * Сбой вычитки в рабочем цикле (аудит M1, BUG-5) НЕ переводит сессию в код 1:
+ * транзакция потеряна локально, FIFO датчика на месте. Такой случай поднимает
+ * bsp_capture_error_count() и печатается строкой "[RUN] WARN: capture errors",
+ * захват продолжается.
  *
  * Контейнер VLOG (block_seq/CRC32), кнопка PC13 и запись по кольцу на этом
  * этапе сознательно НЕ подключаются.
@@ -91,9 +109,11 @@ static FIL test_file;
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
 static uint8_t spi_rx_buf[BSP_CAPTURE_BUF_SIZE] __attribute__((section(".d1ram"), aligned(4)));
 
-/* Счётчик SENSOR_OVR (FIFO >= 1015 байт) — войдёт в заголовок блока VLOG
-   (Docs/04 §3) на этапе контейнера; здесь только накопление */
-static volatile uint32_t g_sensor_ovr_count;
+/* TIM2 — страховочный опрос датчика каждые 10 мс (Docs/01 §3, Docs/02 §4):
+   потерянный фронт INT1 не должен останавливать захват. */
+#define TIM2_PSC_VALUE 83u   /* Docs/01 §3: APB1 timer clock 84 MHz / (83+1) = 1 MHz */
+#define TIM2_ARR_VALUE 9999u /* 10000 ticks = 10 мс (Docs/01 §3 'прерывание/флаг каждые 10 мс', Docs/02 §4 страховка) */
+#define TIM2_PREEMPT_PRIORITY 6u /* тот же уровень, что EXTI INT1: страховка не затыкает датчик */
 
 
 /* Границы секции .ccmram из scripts/STM32F405RGT6_CCM.ld. Секция NOLOAD:
@@ -106,7 +126,9 @@ extern uint32_t _eccmram;
  * Код ошибки N вспышками (Docs/06_error.md §3): N вспышек по 200 мс, затем
  * пауза до конца цикла в 3 с. Бесконечно, пока питание не перезапустили.
  *   1 — нет ответа от акселерометра (Docs/06 §3)
- *   2 — проблема с SD-картой: SDIO не инициализирован либо f_mount с ошибкой
+ *   2 — проблема с SD-картой на этапе BOOT: SDIO не инициализирован либо
+ *       f_mount с ошибкой (Docs/06 §2 п.2, §3)
+ *   4 — сбой записи во время работы: f_write / f_sync / f_close (Docs/06 §3)
  */
 static void fault_blink_code(uint32_t flash_count)
 {
@@ -210,12 +232,44 @@ static void fill_test_block(void)
     }
 }
 
+/**
+ * TIM2 — страховочный опрос датчика: update-флаг каждые 10 мс (Docs/01 §3,
+ * Docs/02 §4 "Страховка по таймеру"). Если фронт FWM на PB5 потерян, главный
+ * цикл всё равно раз в 10 мс попробует вычитку (g_tim2_poll_flag).
+ *
+ * Регистры CMSIS заданы напрямую, а не через HAL_TIM: модуль HAL TIM в
+ * lib/stm32f4xx_hal_conf.h сознательно ВЫКЛЮЧЕН (HAL_TIM_MODULE_ENABLED
+ * закомментирован) и включать его ради одного флага нельзя — это htim2 с
+ * конечным автоматом и лишние КБ кода в прошивке настольного этапа.
+ */
+static void tim2_10ms_init(void)
+{
+    __HAL_RCC_TIM2_CLK_ENABLE();
+
+    TIM2->PSC = TIM2_PSC_VALUE;
+    TIM2->ARR = TIM2_ARR_VALUE;
+    TIM2->EGR = TIM_EGR_UG; /* генерирует update: PSC/ARR загружаются сразу,
+                               не в конце следующего цикла счётчика (RM0090) */
+    TIM2->SR = 0u;          /* снятие UIF, поставленного этим EGR: первый тик
+                               обязан быть полным 10 мс */
+    TIM2->DIER = TIM_DIER_UIE;
+    TIM2->CR1 = TIM_CR1_CEN;
+
+    HAL_NVIC_ClearPendingIRQ(TIM2_IRQn);
+    HAL_NVIC_SetPriority(TIM2_IRQn, TIM2_PREEMPT_PRIORITY, 0u);
+    HAL_NVIC_EnableIRQ(TIM2_IRQn);
+}
+
 int main(void)
 {
     uint8_t chip_id;
-    uint16_t capture_len = 0u;
     FRESULT fr;
     UINT bw;
+
+    /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем новый
+       уровень один раз и продолжаем работу — потеря одной транзакции не переводит
+       сессию в код 1. */
+    static uint32_t capture_errors_reported;
 
     bsp_meminit();
     HAL_Init();
@@ -266,6 +320,7 @@ int main(void)
 
     bsp_capture_dma_init();  /* DMA2 Stream0/CH3 = SPI1_RX, Stream3/CH3 = SPI1_TX */
     bsp_capture_exti_init(); /* PB5 = EXTI5, нарастающий фронт, NVIC приоритет 6  */
+    tim2_10ms_init();        /* TIM2 flag каждые 10 мс — страховка опроса (Docs/01 §3) */
 
     if (bsp_capture_error_count() != 0u) {
         bsp_uart_printf("[BOOT] ERR: SPI1 DMA/EXTI failed\r\n");
@@ -320,7 +375,8 @@ int main(void)
     if (fr != FR_OK || bw != (UINT)TEST_WRITE_BYTES) {
         bsp_uart_printf("[TEST] ERR: f_write failed (%u, bytes=%u)\r\n", (unsigned int)fr,
                         (unsigned int)bw);
-        fault_blink_code2();
+        /* Сбой записи во время работы — код 4 (Docs/06 §3), а не код 2 */
+        fault_blink_code(4u);
     }
 
     bsp_uart_printf("[TEST] Write successful, bytes written: %u\r\n", (unsigned int)bw);
@@ -330,13 +386,15 @@ int main(void)
     fr = f_sync(&test_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[TEST] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
-        fault_blink_code2();
+        /* Сбой сброса FAT/DIR на карту — код 4 (Docs/06 §3) */
+        fault_blink_code(4u);
     }
 
     fr = f_close(&test_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[TEST] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
-        fault_blink_code2();
+        /* Сбой закрытия файла (FAT/DIR не дописаны) — код 4 (Docs/06 §3) */
+        fault_blink_code(4u);
     }
 
     bsp_uart_printf("[TEST] File write OK\r\n");
@@ -349,82 +407,55 @@ int main(void)
         HAL_Delay(OK_FLASH_MS);
     }
 
-    /* --- цикл захвата датчика (Docs/05 §2 п.1, Docs/02 §4 п.2..4):
-       INT1 -> FIFO_LENGTH -> DMA-вычитка -> разбор -> кольцо. Динамика
-       FIFO читается каждый раз заново, размер вычитки — срез на момент
-       запуска. Этот цикл так же удерживает весь путь захвата от
-       линкерского --gc-sections. --- */
+    /* --- цикл захвата датчика (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
+       INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(): Quiesce ->
+       FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX. Разбор
+       фреймов и складывание в кольцо — В прерывании завершения приёма. Здесь
+       только запуск следующей вычитки и настольная индикация. Динамика FIFO
+       читается заново каждый заход. Этот цикл так же удерживает весь путь
+       захвата от линкерского --gc-sections. --- */
     while (1) {
-        bool fired;
+        bool need_capture;
 
-        /* Проверка и сброс флага — ОДНА атомарная операция (аудит M1, K3).
+        /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
            INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий
            фронт: если EXTI9_5_IRQHandler успеет взвести g_int1_triggered между
            чтением и обнулением, флаг будет потерян, а новых фронтов не будет
            никогда (линия уже HIGH) — захват вставал навечно при полном FIFO.
-           Критическая секция = 2 инструкции, захвату это не мешает. */
+           Критическая секция = 4 инструкции, захвату это не мешает. Страховой
+           флаг TIM2 (10 мс, Docs/01 §3) снимается в той же секции. */
         __disable_irq();
-        fired = g_int1_triggered;
+        need_capture = g_int1_triggered || g_tim2_poll_flag;
         g_int1_triggered = false;
+        g_tim2_poll_flag = false;
         __enable_irq();
 
-        if (fired) {
-            uint16_t fifo_bytes;
-            uint16_t read_len;
-
-            /* Docs/02 §4 п.2: сначала динамика FIFO, потом вычитка */
-            fifo_bytes = drv_bmi160_get_fifo_length();
-            if (fifo_bytes > BMI160_FIFO_LENGTH_MAX) {
-                /* 0xFFFF: линия SPI1 сдохла — вычитку не запускаем, датчик не трогаем */
-                continue;
-            }
-            if (fifo_bytes == 0u) {
-                continue; /* Docs/02 §4 п.3: прерывание снято, читать нечего */
-            }
-            if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
-                g_sensor_ovr_count++; /* SENSOR_OVR в заголовок блока, Docs/04 §3 */
-            }
-
-            /* Docs/02 §4 п.4: N = min(fifo_bytes, 252) */
-            read_len = (fifo_bytes > (uint16_t)BSP_CAPTURE_MAX_LEN) ? (uint16_t)BSP_CAPTURE_MAX_LEN
-                                                                    : fifo_bytes;
-
-            /* Округление ВНИЗ до кратного 7 (аудит M1, K4). Нечётный хвост
-               1..6 байт — часть фрейма: вычитав его из FIFO, следующая
-               DMA-вычитка начнётся с середины фрейма, парсер потеряет
-               синхронизацию и будет сыпать мусором до бесконечности. Хвост
-               остаётся в FIFO и дочитывается следующим заходом. */
-            read_len = (uint16_t)(read_len - (read_len % BSP_CAPTURE_FRAME_BYTES));
-            if (read_len == 0u) {
-                continue; /* меньше одного фрейма — вычитку не запускаем */
-            }
-
-            /* g_dma_busy внутри bsp_capture_start_dma() глушит повторный
-               запуск, если предыдущая вычитка ещё в полёте. Отказ — НЕ
-               потеря данных (FIFO датчика на месте), но и длину сохранять
-               нельзя: иначе разбор по capture_len пойдёт поверх буфера
-               ПРЕДЫДУЩЕЙ транзакции (аудит M1, V1). */
-            if (bsp_capture_start_dma(spi_rx_buf, read_len)) {
-                capture_len = read_len;
-            }
-            if (bsp_capture_error_count() != 0u) {
-                fault_blink_code1();
-            }
+        if (need_capture) {
+            /* Длину выбирает сам модуль захвата (Docs/02 §4 п.2..4). Молчаливый
+               false — это "вычитка ещё в полёте" (g_dma_busy) либо "FIFO меньше
+               одного фрейма" (Docs/02 §4 п.3): буфер в обоих случаях не заполнялся,
+               разбирать его по прежней длине нельзя (аудит M1, V1). */
+            (void)bsp_capture_start_dma(spi_rx_buf);
         }
 
+        /* Разбор принятого пакета уже выполнен в DMA2_Stream0_IRQHandler через
+           bsp_capture_parse_last_packet() (Docs/05 §2 п.1) — до того, как сюда
+           добрался бы перезапуск DMA в тот же spi_rx_buf (аудит M1, BUG-2).
+           Флаг остался только индикацией: PB2 дёргается на каждый принятый пакет
+           — визуальная проверка всего цикла INT1 -> DMA -> разбор -> кольцо. */
         if (g_dma_done) {
             g_dma_done = false;
-
-            /* Разбор принятого пакета и складывание {x, y, z} в текущий слот
-               кольца (Docs/02 §4, Docs/05 §2 п.1) */
-            bsp_capture_parse_fifo(spi_rx_buf, capture_len);
-            if (bsp_capture_error_count() != 0u) {
-                fault_blink_code1();
-            }
-
-            /* PB2 дёргается на каждый разобранный пакет — визуальная
-               проверка всего цикла: INT1 -> DMA -> разбор -> кольцо */
             HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+        }
+
+        /* Сбой вычитки (аудит M1, BUG-5): предупреждаем и продолжаем сессию.
+           Код 1 внутри рабочего цикла останавливал запись из-за одной потерянной
+           транзакции, тогда как FIFO датчика на месте и следующая вычитка
+           возможна. Фатальным сбой захвата остаётся только на этапе BOOT. */
+        if (bsp_capture_error_count() != capture_errors_reported) {
+            capture_errors_reported = bsp_capture_error_count();
+            bsp_uart_printf("[RUN] WARN: capture errors = %u\r\n",
+                            (unsigned int)capture_errors_reported);
         }
     }
 }

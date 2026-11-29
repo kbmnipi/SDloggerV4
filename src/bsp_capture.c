@@ -1,15 +1,21 @@
 /**
  * bsp_capture.c — захват сырых байтов FIFO BMI160 по SPI1 DMA (Docs/02 §4, Docs/03 §1).
  *
- * Транзакция вычитки (одна, непрерывная, пока CS = 0):
- *   1. Quiesce: потоки остановлены, SPI1->CR2 RXDMAEN/TXDMAEN сброшены, SPI1->DR пуст.
- *   2. CS (PA4) = 0 и одиночный байт 0xA4 (0x80 | 0x24) опросом — открывается окно FIFO_DATA.
- *   3. DMA2 Stream 0/CH3: SPI1->DR -> dest_buf (len байт).
- *   4. DMA2 Stream 3/CH3: массив dummy-байтов -> SPI1->DR (len байт) — тактовые импульсы.
- *   5. TC потока приёма (stm32f4xx_it.c) -> bsp_capture_dma_complete() -> CS = 1.
+ * Транзакция вычитки (одна, непрерывная, пока CS = 0) — порядок Docs/02 §4 п.1..4:
+ *   1. Quiesce (п.1): потоки остановлены, SPI1->CR2 RXDMAEN/TXDMAEN сброшены, SPI1->DR пуст.
+ *   2. FIFO_LENGTH_0..1 (0x22..0x23) опросом (п.2) -> fifo_bytes; SENSOR_OVR >= 1015 (п.3).
+ *   3. CS (PA4) = 0 и одиночный байт 0xA4 (0x80 | 0x24) опросом — открывается окно FIFO_DATA.
+ *   4. DMA2 Stream 0/CH3: SPI1->DR -> dest_buf (N байт, N = min(fifo_bytes, 252), кратно 7) (п.4).
+ *   5. DMA2 Stream 3/CH3: массив dummy-байтов -> SPI1->DR (N байт) — тактовые импульсы.
+ *   6. TC потока приёма (stm32f4xx_it.c) -> bsp_capture_dma_complete() -> CS = 1.
  *
- * Обработка принятых байтов (заголовки 0x84/0x80/0x40, кольцевой буфер) на этом
- * этапе отсутствует — только доставка сырых данных.
+ * Разбор принятых байтов (заголовки 0x84/0x80/0x40, кольцевой буфер) выполняется
+ * В прерывании завершения приёма: DMA2_Stream0_IRQHandler -> 
+ * bsp_capture_parse_last_packet() (Docs/05 §2 п.1). Только так пакет успевает
+ * попасть в кольцо до того, как главный цикл перезапустит DMA в тот же буфер.
+ *
+ * Длина вычитки определяется внутри bsp_capture_start_dma(): FIFO_LENGTH
+ * читается сразу после Quiesce (Docs/02 §4 п.1..4), вызывающий длину не задаёт.
  */
 
 #include "bsp_capture.h"
@@ -35,6 +41,7 @@
 #define CAPTURE_EXTI_IRQn EXTI9_5_IRQn
 #define CAPTURE_EXTI_PREEMPT_PRIORITY 6 /* по заданию этапа M0 */
 #define CAPTURE_DMA_PREEMPT_PRIORITY 5  /* выше EXTI: конец приёма не ждёт следующего FWM */
+#define CAPTURE_SPI1_PREEMPT_PRIORITY 6 /* сбой SPI1 = уровень прерывания датчика */
 
 /* Команда чтения FIFO_DATA: 0x80 | 0x24 (Docs/02 §1). При чтении 0x24 адрес
    не инкрементируется — последовательно выгружается сам FIFO. */
@@ -67,6 +74,16 @@ static uint8_t g_tx_dummy[BSP_CAPTURE_MAX_LEN] __attribute__((section(".d1ram"),
 
 static volatile uint32_t g_capture_errors;
 static volatile uint32_t g_capture_skip_frames;
+
+/* SENSOR_OVR: FIFO датчика >= 1015 байт (Docs/02 §4 п.3). Счётчик живёт здесь,
+   наружу — bsp_capture_sensor_ovr_count(); войдёт в заголовок блока VLOG
+   на этапе контейнера (Docs/04 §3). */
+static volatile uint32_t g_capture_sensor_ovr;
+
+/* Принятый пакет последней завершённой вычитки: буфер и длина. Ставятся
+   ДО запуска потоков, читаются из прерывания TC (bsp_capture_parse_last_packet). */
+static uint8_t *g_capture_dest;
+static uint16_t g_capture_accepted_len;
 
 /* Вычитка в полёте: ставит bsp_capture_start_dma(), снимает
    DMA2_Stream0_IRQHandler (TC или ошибка). См. bsp_capture.h */
@@ -174,11 +191,31 @@ void bsp_capture_dma_init(void)
     (void)capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS);
     SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
 
-    /* Прерывание ставим только на приём (Transfer Complete потока 0).
-       Поток передачи завершается на такт позже и прерывания не требует. */
+    /* Прерывание ставим на приём (Transfer Complete потока 0) И на передачу
+       (поток 3, он завершается на такт позже): TEIF3/TCIF3 теперь доходят до
+       HAL_DMA_IRQHandler (stm32f4xx_it.c) — сбой TX-потока больше не может
+       бесследно оставить g_dma_busy = true и CS = LOW (Docs/02 §4 п.1,
+       аудит M1 BUG-4). */
     HAL_NVIC_ClearPendingIRQ(DMA2_Stream0_IRQn);
     HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, CAPTURE_DMA_PREEMPT_PRIORITY, 0u);
     HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+
+    HAL_NVIC_ClearPendingIRQ(DMA2_Stream3_IRQn);
+    HAL_NVIC_SetPriority(DMA2_Stream3_IRQn, CAPTURE_DMA_PREEMPT_PRIORITY, 0u);
+    HAL_NVIC_EnableIRQ(DMA2_Stream3_IRQn);
+
+    /* OVR/MODF/FRE на SPI1 во время DMA-вычитки теперь обрабатывает
+       HAL_SPI_IRQHandler (stm32f4xx_it.c), а не бесконечный .weak цикл из
+       startup (Docs/02 §4 «Сброс при сбое SPI/DMA», аудит M1 BUG-4).
+       Честно о границах: HAL_SPI_IRQHandler разбирает эти флаги только когда в
+       SPI1->CR2 стоит ERRIE (hal_spi.c:2418 проверяет
+       SPI_CHECK_IT_SOURCE(itsource, SPI_IT_ERR)); ERRIE ставят IT/DMA-функции
+       HAL, а нашу вычитку потоками мы запускаем сами через HAL_DMA_Start_IT,
+       поэтому основным источником отчёта о сбое остаются флаги DMA2 Stream0 ->
+       bsp_capture_error_raise() и теперь ещё HAL_DMA_IRQHandler потока 3. */
+    HAL_NVIC_ClearPendingIRQ(SPI1_IRQn);
+    HAL_NVIC_SetPriority(SPI1_IRQn, CAPTURE_SPI1_PREEMPT_PRIORITY, 0u);
+    HAL_NVIC_EnableIRQ(SPI1_IRQn);
 }
 
 void bsp_capture_exti_init(void)
@@ -203,39 +240,71 @@ void bsp_capture_exti_init(void)
     HAL_NVIC_EnableIRQ(CAPTURE_EXTI_IRQn);
 }
 
-bool bsp_capture_start_dma(uint8_t *dest_buf, uint16_t len)
+bool bsp_capture_start_dma(uint8_t *dest_buf)
 {
     SPI_HandleTypeDef *hspi = drv_bmi160_spi_handle();
     uint8_t cmd = BMI160_CMD_READ_FIFO_DATA;
+    uint16_t fifo_bytes;
+    uint16_t read_len;
 
-    /* Reentrancy gate: предыдущая вычитка ещё в полёте (FWM мог подняться
-       раньше, чем главный цикл разобрал пакет). Перезапуск потоков на середине
-       транзакции изуродовал бы и буфер, и окно CS — отклоняем молча (false без
-       инкремента ошибок: вызывающий не должен был считать, что данные пришли). */
+    /* Docs/02 §4 п.1: Reentrancy gate — предыдущая вычитка ещё в полёте
+       (FWM мог подняться раньше, чем прерывание TC разберёт пакет). Перезапуск
+       потоков на середине транзакции изуродовал бы и буфер, и окно CS —
+       отклоняем молча (false без инкремента ошибок: вызывающий не должен был
+       считать, что данные пришли). */
     if (g_dma_busy) {
         return false;
     }
 
-    if (dest_buf == NULL || len == 0u || len > BSP_CAPTURE_MAX_LEN) {
+    if (dest_buf == NULL) {
         capture_fail();
+        return false;
+    }
+
+    /* Docs/02 §4 п.1: Quiesce — потоки остановлены, DMA-запросы SPI1 сброшены,
+       SPI1->DR пуст. Обязательно ДО опроса FIFO_LENGTH: иначе остаток прошлой
+       транзакции прочитался бы как счётчик байт. */
+    SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
+    if (!capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS) ||
+        !capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS)) {
+        capture_fail();
+        return false;
+    }
+    capture_flush_spi_rx();
+
+    /* Docs/02 §4 п.2: динамика FIFO читается каждый заход заново */
+    fifo_bytes = drv_bmi160_get_fifo_length();
+    if (fifo_bytes == BMI160_FIFO_LENGTH_SPI_ERROR) {
+        /* 0xFFFF: линия SPI1 сдохла — вычитку не запускаем, но сбой засчитан
+           (запрет тихих отказов), а не проигнорирован */
+        capture_fail();
+        return false;
+    }
+    if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
+        g_capture_sensor_ovr++; /* Docs/02 §4 п.3: SENSOR_OVR */
+    }
+
+    /* Docs/02 §4 п.4: N = min(fifo_bytes, 252) */
+    read_len = (fifo_bytes > (uint16_t)BSP_CAPTURE_MAX_LEN) ? (uint16_t)BSP_CAPTURE_MAX_LEN
+                                                            : fifo_bytes;
+
+    /* Округление ВНИЗ до кратного 7 (Docs/02 §4 п.4). Нечётный хвост 1..6 байт
+       — часть фрейма: вычитав его из FIFO, следующая DMA-вычитка начнётся с
+       середины фрейма, парсер потеряет синхронизацию и будет сыпать мусором.
+       Хвост остаётся в FIFO и дочитывается следующим заходом. */
+    read_len = (uint16_t)(read_len - (read_len % BSP_CAPTURE_FRAME_BYTES));
+    if (read_len == 0u) {
+        /* Docs/02 §4 п.3: fifo_bytes < 7 — прерывание снято, читать нечего.
+           Штатный короткий опрос, ошибкой не считается. */
         return false;
     }
 
     g_dma_busy = true;
     g_dma_done = false;
 
-    /* 1. Quiesce (Docs/02 §4 п.1) */
-    SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
-    if (!capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS) ||
-        !capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS)) {
-        g_dma_busy = false;
-        capture_fail();
-        return false;
-    }
-    capture_flush_spi_rx();
-
-    /* 2. CS = 0 и командный байт. HAL_SPI_Transmit() в 2-проводном режиме сам
-       читает SR+DR в конце, т.е. оставляет RXNE/OVR сброшенными. */
+    /* Docs/02 §4 п.4: CS = 0 и командный байт. HAL_SPI_Transmit() в
+       2-проводном режиме сам читает SR+DR в конце, т.е. оставляет RXNE/OVR
+       сброшенными. */
     drv_bmi160_cs_write(true);
     if (HAL_SPI_Transmit(hspi, &cmd, 1u, CAPTURE_SPI_TIMEOUT_MS) != HAL_OK) {
         drv_bmi160_cs_write(false);
@@ -253,22 +322,32 @@ bool bsp_capture_start_dma(uint8_t *dest_buf, uint16_t len)
     NVIC_ClearPendingIRQ(DMA2_Stream0_IRQn);
     DMA2->LIFCR = CAPTURE_RX_DMA_FLAGS;
 
-    /* 3. Сначала включаем запрос и запускаем приём, только потом передачу:
-       тактовые импульсы не должны появиться раньше готовности RX DMA. */
+    /* Буфер и принятая длина объявляются ДО запуска потоков: прерывание TC
+       разбирает пакет по ним, и обязано видеть ровно те данные, которые
+       реально пришли (Docs/05 §2 п.1). */
+    g_capture_dest = dest_buf;
+    g_capture_accepted_len = read_len;
+
+    /* Docs/02 §4 п.4: Сначала включаем запрос и запускаем приём, только потом
+       передачу: тактовые импульсы не должны появиться раньше готовности RX DMA. */
     SPI1->CR2 |= SPI_CR2_RXDMAEN;
-    if (HAL_DMA_Start_IT(&g_hdma_spi1_rx, (uint32_t)&SPI1->DR, (uint32_t)dest_buf, len) != HAL_OK) {
+    if (HAL_DMA_Start_IT(&g_hdma_spi1_rx, (uint32_t)&SPI1->DR, (uint32_t)dest_buf, read_len) != HAL_OK) {
         SPI1->CR2 &= (uint32_t)~SPI_CR2_RXDMAEN;
         drv_bmi160_cs_write(false);
+        g_capture_accepted_len = 0u;
+        g_capture_dest = NULL;
         g_dma_busy = false;
         capture_fail();
         return false;
     }
 
     SPI1->CR2 |= SPI_CR2_TXDMAEN;
-    if (HAL_DMA_Start_IT(&g_hdma_spi1_tx, (uint32_t)&g_tx_dummy[0], (uint32_t)&SPI1->DR, len) != HAL_OK) {
+    if (HAL_DMA_Start_IT(&g_hdma_spi1_tx, (uint32_t)&g_tx_dummy[0], (uint32_t)&SPI1->DR, read_len) != HAL_OK) {
         SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
         (void)capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS);
         drv_bmi160_cs_write(false);
+        g_capture_accepted_len = 0u;
+        g_capture_dest = NULL;
         g_dma_busy = false;
         capture_fail();
         return false;
@@ -290,7 +369,8 @@ void bsp_capture_dma_complete(void)
 
 /**
  * Разбор принятого пакета FIFO_DATA и складывание сэмплов в кольцо.
- * Вызывается из главного цикла после g_dma_done (Docs/05 §2 п.1).
+ * Вызывается из прерывания завершения приёма через bsp_capture_parse_last_packet()
+ * (Docs/05 §2 п.1). Публичная: остаётся точкой ручного разбора буфера вызывающим.
  */
 void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
 {
@@ -347,6 +427,21 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
     }
 }
 
+/**
+ * Разбор пакета последней завершённой DMA-вычитки (Docs/05 §2 п.1).
+ * Вызывается из DMA2_Stream0_IRQHandler: разбор обязан завершиться ДО того,
+ * как главный цикл перезапустит вычитку в тот же spi_rx_buf (аудит M1, BUG-2).
+ */
+void bsp_capture_parse_last_packet(void)
+{
+    if (g_capture_dest == NULL || g_capture_accepted_len == 0u) {
+        capture_fail(); /* TC без принятой транзакции: состояние буфера неизвестно */
+        return;
+    }
+
+    bsp_capture_parse_fifo(g_capture_dest, g_capture_accepted_len);
+}
+
 DMA_HandleTypeDef *bsp_capture_rx_dma_handle(void)
 {
     return &g_hdma_spi1_rx;
@@ -365,4 +460,9 @@ uint32_t bsp_capture_skip_frame_count(void)
 uint32_t bsp_capture_error_count(void)
 {
     return g_capture_errors;
+}
+
+uint32_t bsp_capture_sensor_ovr_count(void)
+{
+    return g_capture_sensor_ovr;
 }

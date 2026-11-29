@@ -20,9 +20,17 @@ extern volatile bool g_int1_triggered;
 /** Приём FIFO по SPI1_RX DMA завершён — выставляется из DMA2_Stream0_IRQHandler. */
 extern volatile bool g_dma_done;
 
-/* Заглушки на периферию будущих этапов (BMI160 FIFO / DMA2 / SDIO):
-   только снятие флагов. Без них случайное срабатывание уходит в .weak
-   бесконечный цикл из startup_stm32f405xx.S. */
+/**
+ * Страховой опрос датчика каждые 10 мс (TIM2 update, Docs/01 §3, Docs/02 §4) —
+ * выставляется из TIM2_IRQHandler, сбрасывает его main.c.
+ */
+extern volatile bool g_tim2_poll_flag;
+
+/* Векторы прерываний прошивки. Часть из них рабочая (INT1 датчика, SPI1 RX/TX
+   DMA, SPI1, TIM2 страховка опроса, SDIO и её DMA), часть — заглушки на
+   неиспользуемые потоки DMA1 Stream2/3: они только снимают флаги, чтобы
+   случайное срабатывание не ушло в .weak бесконечный цикл из
+   startup_stm32f405xx.S. Кто включён и почему — комментарий в src/stm32f4xx_it.c. */
 void EXTI9_5_IRQHandler(void);
 void TIM2_IRQHandler(void);
 void SPI1_IRQHandler(void);

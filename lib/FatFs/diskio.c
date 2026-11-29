@@ -29,6 +29,9 @@
 #define DISK_XFER_TIMEOUT_MS 1000u
 /* Docs/03 §2: до 450 мс на блок — карта программирует флеш после DMA */
 #define DISK_CARD_STATE_MS_PER_BLOCK 450u
+/* CTRL_SYNC: бюджет ожидания HAL_SD_CARD_TRANSFER при сбросе окна FatFs
+   (Docs/03 §2: программирование до 450 мс на блок; Docs/05 §2: f_sync/f_close) */
+#define DISK_SYNC_TIMEOUT_MS 500u
 /* L0: число попыток одной блочной записи до Abort + re-init (Docs/03 §2) */
 #define DISK_WRITE_RETRY_COUNT 3u
 
@@ -204,6 +207,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count)
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)
 {
     SD_HandleTypeDef *hsd;
+    uint32_t start;
 
     if (pdrv != PD_DRV_SDIO) {
         return RES_PARERR;
@@ -213,7 +217,28 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)
 
     switch (cmd) {
     case CTRL_SYNC:
-        /* Конечный автомат HAL доводится до READY в SDIO_IRQHandler/DMA IRQ */
+        /* HAL_SD_GetCardState() возвращает сырое поле CURRENT_STATE из ответа R1
+           на CMD13, т.е. ((resp1 >> 9) & 0x0F) (stm32f4xx_hal_sd.c:2322-2337),
+           а не состояние конечного автомата HAL.
+           HAL_SD_CARD_PROGRAMMING (7) — ШТАТНОЕ занятое состояние: по Docs/03 §2
+           карта программирует флеш до ~450 мс на блок, и Docs/05 §2 (f_sync,
+           f_close, f_sync раз в 10..25 с) требует дождаться конца, а не отказывать.
+           Отказ здесь тем более губителен: ff.c:968 sync_window() вызывает
+           CTRL_SYNC на каждом сбросе окна FAT/DIR, поэтому немедленный RES_ERROR
+           превращал бы здоровую карту в FR_DISK_ERR.
+           Опрос: пока PROGRAMMING — повторять CMD13; за DISK_SYNC_TIMEOUT_MS
+           уйти в RES_ERROR. Любой другой код состояния (в т.ч. 0, которое
+           GetCardState возвращает при сбое самой CMD13) даёт RES_ERROR сразу,
+           так что бесконечного цикла нет. Граница времени проверяется МЕЖДУ
+           вызовами CMD13: внутренняя SDMMC_CmdSendStatus() сидит на
+           SDIO_CMDTIMEOUT (ll_sdmmc.h:325) и сама этот бюджет не уменьшает. */
+        start = HAL_GetTick();
+        while (HAL_SD_GetCardState(hsd) == HAL_SD_CARD_PROGRAMMING) {
+            if ((HAL_GetTick() - start) > DISK_SYNC_TIMEOUT_MS) {
+                return RES_ERROR;
+            }
+        }
+
         return (HAL_SD_GetCardState(hsd) == HAL_SD_CARD_TRANSFER) ? RES_OK : RES_ERROR;
 
     case GET_SECTOR_COUNT:

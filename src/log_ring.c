@@ -11,6 +11,10 @@
 
 #include "log_ring.h"
 
+/* Нужен только ради CMSIS-интринсика __DMB() (core_cm4.h) для барьера перед
+   публикацией head (Docs/05 §2 п.1). */
+#include "stm32f4xx_hal.h"
+
 /* 16 * 4096 = 65536 байт D1 SRAM. KEEP в скрипте линковщика обязателен:
    к буферу обращается железо (SDIO DMA) без явных ссылок из кода. */
 static uint8_t ring_buf[RING_BLOCK_COUNT][RING_BLOCK_SIZE]
@@ -65,6 +69,14 @@ bool ring_push_sample(int16_t x, int16_t y, int16_t z)
         g_ring.current_block_samples = 0u;
         return true;
     }
+
+    /* Барьер перед публикацией индекса (Docs/05 §2 п.1: «заполняем заголовок
+       блока, делаем __DMB() и сдвигаем head»): все 4080 байт полезной нагрузки
+       блока обязаны стать видимыми в памяти ДО того, как head объявит блок
+       готовым — потребитель (запись на карту по head/tail, SDIO-DMA читает слот
+       напрямую) иначе может начать читать блок раньше, чем в нём лежат данные.
+       Ветку переполнения выше это не касается: сброшенный блок не публикуется. */
+    __DMB();
 
     g_ring.head = (uint16_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
     g_ring.current_block_samples = 0u;

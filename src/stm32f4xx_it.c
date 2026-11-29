@@ -11,11 +11,14 @@
 
 #include "bsp_capture.h"
 #include "bsp_sdio.h"
+#include "drv_bmi160.h"
 
-/* Фронт INT1 (PB5) и конец приёма FIFO по DMA — единственные данные, которые
-   прерывания передают главному циклу. Сбрасывает их main.c. */
+/* Фронт INT1 (PB5), конец приёма FIFO по DMA и страховочный тик TIM2 —
+   единственные данные, которые прерывания передают главному циклу.
+   Сбрасывает их main.c. */
 volatile bool g_int1_triggered;
 volatile bool g_dma_done;
+volatile bool g_tim2_poll_flag;
 
 /* Линия BMI160 INT1: PB5 = линия EXTI5 (EXTI_PR_PR5, Docs/01 §2) */
 #define IT_EXTI_INT1_LINE EXTI_PR_PR5
@@ -26,8 +29,10 @@ volatile bool g_dma_done;
 /* Флаги потока (RM0090): у DMA1 и DMA2 позиции битов одинаковые — флаги
    потоков 0..3 в LIFCR, потоков 4..7 в HIFCR. HAL покрывает обе половины
    одной группой масок (DMA_FLAG_FEIF3_7 = поток 3 в LIFCR или поток 7 в HIFCR).
-   Заглушки: DMA1 Stream2/3 — альтернативная пара SPI1_RX/SPI1_TX по RM0090,
-   DMA2 Stream3 — SPI1_TX по Docs/03 §1. */
+   IT_DMA_S2_FLAGS/IT_DMA_S3_FLAGS нужны только заглушкам DMA1 Stream2/3 —
+   альтернативной паре SPI1_RX/SPI1_TX по RM0090, которую прошивка не
+   использует. Рабочий SPI1_TX (DMA2 Stream 3, Docs/03 §1) разводит флаги
+   сам внутри HAL_DMA_IRQHandler(). */
 #define IT_DMA_S2_FLAGS                                                                                  \
     (DMA_FLAG_FEIF2_6 | DMA_FLAG_DMEIF2_6 | DMA_FLAG_TEIF2_6 | DMA_FLAG_HTIF2_6 | DMA_FLAG_TCIF2_6)
 #define IT_DMA_S3_FLAGS                                                                                  \
@@ -91,13 +96,24 @@ void DMA2_Stream0_IRQHandler(void)
 
         bsp_capture_rx_dma_handle()->State = HAL_DMA_STATE_READY;
         bsp_capture_tx_dma_handle()->State = HAL_DMA_STATE_READY;
+
+        /* Разбор пакета в этом же прерывании (Docs/05 §2 п.1): главный цикл не
+           должен успеть перезапустить вычитку в spi_rx_buf поверх неразобранных
+           байтов (аудит M1, BUG-2). */
+        bsp_capture_parse_last_packet();
     }
 }
 
-/* ---- безопасные заглушки на периферию будущих этапов (TIM2, SDIO) ----
-   Пока NVIC этих периферий не включён, обработчики не вызываются. Если шум
-   или случайный флаговый сброс поднимет прерывание, вектор не должен уйти в
-   .weak бесконечный цикл startup: флаги снимаются, выход. */
+/* ---- обработчики периферии ----
+   Работают (NVIC включён самой прошивкой): EXTI9_5_IRQn и DMA2_Stream0_IRQn
+   (INT1 датчика и SPI1_RX, bsp_capture.c), DMA2_Stream3_IRQn (SPI1_TX,
+   bsp_capture.c), SPI1_IRQn (ошибки шины датчика, bsp_capture.c),
+   TIM2_IRQn (страховочный опрос 10 мс, main.c), SDIO_IRQn и DMA2_Stream6_IRQn
+   (запись на карту, bsp_sdio.c).
+   Заглушками остались DMA1_Stream2_IRQn и DMA1_Stream3_IRQn: альтернативная
+   по RM0090 пара SPI1_RX/SPI1_TX, которую прошивка не использует и NVIC которых
+   не включён. Вектор обязан существовать: случайный флаговый сброс не должен
+   уйти в .weak бесконечный цикл из startup_stm32f405xx.S. */
 
 /**
  * SDIO (запись/чтение блоков MicroSD). Диспетчер HAL обязателен: именно
@@ -122,24 +138,42 @@ void DMA2_Stream6_IRQHandler(void)
 }
 
 /**
- * TIM2 — таймер этапа записи (NVIC ещё не включён, обработчик-страховка).
+ * TIM2 — страховочный опрос датчика: флаг каждые 10 мс (Docs/01 §3: APB1-таймер
+ * 84 МГц, PSC = 83 -> 1 МГц; Docs/02 §4 "Страховка по таймеру (10 мс)").
+ * Обработчик только поднимает g_tim2_poll_flag — вычитку запускает главный цикл,
+ * прерывание таймера обязано оставаться коротким.
+ *
  * TIM_SR (RM0090 §28.3.3): флаг снимается записью 0 в его бит, запись 1 —
  * не изменяет. Обнуление всего регистра ("TIM2->SR = 0") стирает и флаги
  * захвата CC1x, которые появятся на этапе timestamps, поэтому гасим ровно
  * два штатных источника — Update и CC1 (аналог
- * __HAL_TIM_CLEAR_IT(htim, TIM_IT_UPDATE | TIM_IT_CC1); своей htim2 у
- * заглушки нет).
+ * __HAL_TIM_CLEAR_IT(htim, TIM_IT_UPDATE | TIM_IT_CC1); своей htim2 нет).
  */
 void TIM2_IRQHandler(void)
 {
+    uint32_t sr = TIM2->SR;
+
+    if ((sr & TIM_SR_UIF) != 0u) {
+        g_tim2_poll_flag = true;
+    }
+
     TIM2->SR = (uint32_t)~(TIM_SR_UIF | TIM_SR_CC1IF);
 }
 
+/**
+ * SPI1 = шина датчика BMI160 (Docs/01 §2). Разбирает HAL_SPI_IRQHandler(): он
+ * читает SPI1->SR и SPI1->DR, чем снимает OVR/MODF/FRE (RM0090), помечает
+ * hspi->ErrorCode, а в DMA-фазе гасит RXDMAEN/TXDMAEN и запускает
+ * HAL_DMA_Abort_IT() по hdmarx/hdmatx с SPI_DMAAbortOnError (Docs/02 §4
+ * «Сброс при сбое SPI/DMA», аудит M1 BUG-4). Работает только при ERRIE в
+ * SPI1->CR2 — подробности в комментарии bsp_capture_dma_init().
+ * Колбэков HAL_SPI_* в прошивке нет, поэтому счётчик сбоя захвата растёт там,
+ * где его видно: по флагам DMA2 Stream0 -> bsp_capture_error_raise(), а рост
+ * bsp_capture_error_count() главный цикл печатает строкой [RUN] WARN.
+ */
 void SPI1_IRQHandler(void)
 {
-    /* RM0090: OVR/MODF/CRCERR снимаются чтением SPI_SR с последующим чтением SPI_DR */
-    (void)SPI1->SR;
-    (void)SPI1->DR;
+    HAL_SPI_IRQHandler(drv_bmi160_spi_handle());
 }
 
 void DMA1_Stream2_IRQHandler(void)
@@ -153,7 +187,19 @@ void DMA1_Stream3_IRQHandler(void)
     DMA1->LIFCR = IT_DMA_S3_FLAGS;
 }
 
+/**
+ * DMA2 Stream 3 = SPI1_TX (Docs/03 §1). Ведёт HAL_DMA_IRQHandler(): HAL сам
+ * снимает флаги потока 3 в DMA2_LIFCR, вызывает назначенные колбэки и — главное
+ * при TEIF3 — выключает поток и приводит hdma->State к HAL_DMA_STATE_READY
+ * (stm32f4xx_hal_dma.c:922-952). Назначенных колбэков у нас нет, HAL вызывает
+ * их только при XferCpltCallback/XferErrorCallback != NULL, так что вызов
+ * безопасен.
+ * Смысл постановки прерывания: после сбоя TX-потока состояние потока READY, и
+ * следующая вычитка не упирается в HAL_ERROR/HAL_BUSY на HAL_DMA_Start_IT() —
+ * см. документацию bsp_capture_rx_dma_handle()/bsp_capture_tx_dma_handle()
+ * в bsp_capture.h (Docs/02 §4 п.1, аудит M1 BUG-4).
+ */
 void DMA2_Stream3_IRQHandler(void)
 {
-    DMA2->LIFCR = IT_DMA_S3_FLAGS;
+    HAL_DMA_IRQHandler(bsp_capture_tx_dma_handle());
 }

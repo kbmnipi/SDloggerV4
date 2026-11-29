@@ -19,6 +19,12 @@
 #define SDIO_CMD_PORT GPIOD
 #define SDIO_CMD_PIN GPIO_PIN_2
 
+/* Card Detect слота (Docs/01 §2 "Card Detect": вход, обязательно GPIO_PULLUP,
+   карта вставлена = HIGH). Механический переключатель слота NC-типа: без
+   карты пин замкнут на GND. */
+#define SDIO_CD_PORT GPIOA
+#define SDIO_CD_PIN GPIO_PIN_8
+
 /* SDIO_CK = SDIOCLK / (ClockDiv + 2): 48 МГц / 2 = 24 МГц (Docs/03 §2) */
 #define SDIO_CLOCK_DIV 0u
 
@@ -75,7 +81,19 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 
     /* Одинаковый поток на чтение и запись: HAL_SD сам переключает биты DIR
        (stm32f4xx_hal_sd.c: MODIFY_REG(..., DMA_SxCR_DIR, ...)) перед стартом.
-       SDIO требует FIFO-режим DMA и-word переносы через регистр FIFO. */
+       SDIO требует FIFO-режим DMA и word-переносы через регистр FIFO.
+
+       PFCTRL = 1 — прямое требование строки SDIO таблицы Docs/03 §1 и паттерн
+       эталонного BSP ST (Drivers/BSP/STM324xG_EVAL/stm324xg_eval_sd.c:376-381:
+       DMA_PFCTRL + DMA_FIFO_THRESHOLD_FULL + DMA_MBURST_INC4 + DMA_PBURST_INC4).
+       Peripheral flow control: поток сам останавливается на запросах SDIO, а не
+       гонит данные в периферию на своей скорости. Когда AHB перегружен (одновременный
+       SPI1_RX/TX DMA захвата датчика), SDIO FIFO не опустошается раньше, чем
+       контроллер SDIO успевает его выбрать, и на карте не возникает TXUNDERR —
+       единственная тихая потеря данных на пути записи.
+       Threshold FULL + INCR4 — законная пара для word-переносов: DMA_CheckFifoParam()
+       (stm32f4xx_hal_dma.c:1213..1283) для MDATAALIGN_WORD запрещает HALFFULL /
+       1QUARTER / 3QUARTER целиком, а на FULL допускает только SINGLE и INCR4. */
     g_hdma_sdio.Instance = SDIO_DMA_INSTANCE;
     g_hdma_sdio.Init.Channel = SDIO_DMA_CHANNEL;
     g_hdma_sdio.Init.Direction = DMA_MEMORY_TO_PERIPH;
@@ -83,14 +101,22 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
     g_hdma_sdio.Init.MemInc = DMA_MINC_ENABLE;
     g_hdma_sdio.Init.PeriphDataAlignment = DMA_PDATAALIGN_WORD;
     g_hdma_sdio.Init.MemDataAlignment = DMA_MDATAALIGN_WORD;
-    g_hdma_sdio.Init.Mode = DMA_NORMAL;
+    g_hdma_sdio.Init.Mode = DMA_PFCTRL;
     g_hdma_sdio.Init.Priority = SDIO_DMA_PRIORITY;
     g_hdma_sdio.Init.FIFOMode = DMA_FIFOMODE_ENABLE;
-    g_hdma_sdio.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_HALFFULL;
-    g_hdma_sdio.Init.MemBurst = DMA_MBURST_SINGLE;
-    g_hdma_sdio.Init.PeriphBurst = DMA_PBURST_SINGLE;
+    g_hdma_sdio.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_FULL;
+    g_hdma_sdio.Init.MemBurst = DMA_MBURST_INC4;
+    g_hdma_sdio.Init.PeriphBurst = DMA_PBURST_INC4;
     if (HAL_DMA_Init(&g_hdma_sdio) != HAL_OK) {
         g_sdio_msp_error = true;
+    } else {
+        /* belt-and-braces: повторная явная установка бита PFCTRL. Проверено по
+           вендорскому HAL 1.28.3 этой сборки: HAL_DMA_Init() сам записывает
+           Init.Mode в CR (stm32f4xx_hal_dma.c:237-250, макрос DMA_PFCTRL —
+           это и есть бит DMA_SxCR_PFCTRL, stm32f4xx_hal_dma.h:282), т.е. строка
+           ниже избыточна. Оставлена как гарантия PFCTRL независимо от версии HAL
+           и от остатков CR предыдущей транзакции (Docs/03 §1). */
+        g_hdma_sdio.Instance->CR |= DMA_SxCR_PFCTRL;
     }
 
     __HAL_LINKDMA(hsd, hdmarx, g_hdma_sdio);
@@ -145,8 +171,30 @@ void HAL_SD_AbortCallback(SD_HandleTypeDef *hsd)
 
 bool bsp_sdio_init(void)
 {
+    GPIO_InitTypeDef cd = {0};
+
     if (g_sdio_ready) {
         return true;
+    }
+
+    /* Card Detect PA8 ДО любой работы с SDIO (Docs/06 §2 п.2: проверка карты
+       идёт раньше инициализации SDIO). Вход обязательно с GPIO_PULLUP
+       (Docs/01 §2): слот NC-типа, карта вставлена -> PA8 = HIGH, карты нет ->
+       переключатель замыкает пин на GND. Отказ по LOW — это код 2 (Docs/06 §3),
+       и мы не прогоняем зря всю лесенку CMD0/CMD8/ACMD41/CMD2/CMD3/CMD9/CMD10/
+       CMD7 со всеми её таймаутами на пустом слоте.
+       HAL_SD_MspDeInit() снимает только GPIOC/GPIOD, поэтому PA8 остаётся
+       настроенным между bsp_sdio_reinit() заходами и его не деинициализируем. */
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    cd.Pin = SDIO_CD_PIN;
+    cd.Mode = GPIO_MODE_INPUT;
+    cd.Pull = GPIO_PULLUP;
+    cd.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(SDIO_CD_PORT, &cd);
+
+    if (HAL_GPIO_ReadPin(SDIO_CD_PORT, SDIO_CD_PIN) == GPIO_PIN_RESET) {
+        return false; /* карты нет: быстрый отказ, таймаутная лесенка не тратится */
     }
 
     g_sdio_msp_error = false;
@@ -228,14 +276,22 @@ bool bsp_sdio_abort_recover(void)
 {
     (void)HAL_SD_Abort(&g_hsd);
 
-    /* HAL_SD_Abort() гасит SDIO, но DMA-обвязку не восстанавливает:
-       HAL_DMA_Abort() внутри него не проверяет hdma/hdmarx на NULL и
-       возвращает HAL_ERROR, если поток был не в BUSY, оставляя состояние
-       не-READY. После этого HAL_DMA_Start_IT() вернёт HAL_ERROR на ЛЮБОЙ
-       следующей транзакции, и карта «умирает» до перезапуска питания.
-       Повторный HAL_SD_MspInit() делает HAL_DMA_Init() (принудительно
-       HAL_DMA_STATE_READY) и заново __HAL_LINKDMA() для hdmarx/hdmatx
-       (Docs/03 §2 — обработка сбоев). */
+    /* Проверено по вендорскому HAL 1.28.3, который реально лежит в этой сборке:
+       HAL_SD_Abort() САМ вызывает HAL_DMA_Abort(hsd->hdmatx) для записи и
+       HAL_DMA_Abort(hsd->hdmarx) для чтения (stm32f4xx_hal_sd.c:2367, 2375) и
+       САМ ставит hsd->State = HAL_SD_STATE_READY (stm32f4xx_hal_sd.c:2386),
+       так что претензия к состоянию самого hsd несостоятельна.
+       Настоящая причина повторного HAL_SD_MspInit() — состояние РЕГИСТРОВ
+       потока, а не hsd: HAL_DMA_Abort() на потоке, который не был в BUSY,
+       только выставляет ErrorCode = HAL_DMA_ERROR_NO_XFER, разблокирует handle
+       и возвращает HAL_ERROR, ничего не переписывая в CR и не снимая флаги
+       LIFCR/HIFCR (stm32f4xx_hal_dma.c:520-528). Хвост прошлой транзакции
+       (необнуленный NDTR, зависшие флаги, DIR не переключён) разгребает только
+       HAL_DMA_Init(): он заново пишет CR и FCR и принудительно ставит
+       HAL_DMA_STATE_READY (stm32f4xx_hal_dma.c:237-298), плюс заново
+       __HAL_LINKDMA() для hdmarx/hdmatx. Без этого следующая запись упирается
+       в HAL_ERROR/HAL_BUSY на HAL_DMA_Start_IT() и карта «умирает» до
+       перезапуска питания (Docs/03 §2 — обработка сбоев). */
     g_sdio_msp_error = false;
     HAL_SD_MspInit(&g_hsd);
 
@@ -254,11 +310,36 @@ bool bsp_sdio_abort_recover(void)
     return true;
 }
 
+/**
+ * L1 (Docs/03 §2): полный перезапуск инициализации карты.
+ *
+ * Обход идемпотентного guard'а bsp_sdio_init() обязателен: иначе после 3
+ * неудач записи «переинициализация» была бы пустым вызовом.
+ *
+ * HAL_SD_DeInit() обязана стоять ПЕРВОЙ. Проверено по вендорскому HAL 1.28.3:
+ * HAL_SD_Init() вызывает HAL_SD_MspInit() ТОЛЬКО когда hsd->State ==
+ * HAL_SD_STATE_RESET (stm32f4xx_hal_sd.c:352-374), а HAL_SD_Abort() оставляет
+ * State = HAL_SD_STATE_READY (stm32f4xx_hal_sd.c:2386). Без возврата в RESET
+ * весь низкий уровень — пины SDIO, NVIC (SDIO_IRQn / DMA2_Stream6_IRQn) и,
+ * главное, HAL_DMA_Init() с PFCTRL + FIFO FULL + INCR4 (Docs/03 §1) — не
+ * перенастраивался бы никогда, и «переинициализация» не починила бы ни поток,
+ * ни окно SDIO.
+ *
+ * Что делает HAL_SD_DeInit(): гасит питание SDIO (SD_PowerOFF) и вызывает
+ * HAL_SD_MspDeInit() — реализацию из этого файла — после чего ставит
+ * hsd->State = HAL_SD_STATE_RESET (stm32f4xx_hal_sd.c:468-499). Сама она
+ * транзакцию не прерывает: отмену незавершённой записи выполняет
+ * bsp_sdio_abort_recover() (HAL_SD_Abort), который вызывается раньше.
+ *
+ * Круг MspDeInit -> MspInit восстанавливает GPIOC/GPIOD, DMA2 Stream6/CH4 и
+ * оба NVIC. PA8 (Card Detect) в HAL_SD_MspDeInit() НЕ снимается: тот деинит
+ * трогает только GPIOC/GPIOD, поэтому пин детекта карты переживает reinit без
+ * повторной настройки.
+ */
 void bsp_sdio_reinit(void)
 {
-    /* L1 (Docs/03 §2): полный перезапуск инициализации карты. Обход
-       идемпотентного guard'а bsp_sdio_init() обязателен: иначе после 3
-       неудач записи «переинициализация» была бы пустым вызовом */
+    (void)HAL_SD_DeInit(&g_hsd);
+
     g_sdio_ready = false;
 
     (void)bsp_sdio_init();
