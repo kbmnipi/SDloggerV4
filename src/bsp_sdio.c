@@ -283,8 +283,37 @@ bool bsp_sdio_init(void)
     }
 
     /* CMD55 + ACMD6 (BUS_WIDTH[3:2] = 01) — сам переход в 4 бит и предварительное
-       чтение SCR (ACMD51). Частота на этом шаге = SDIO_CLOCK_DIV_INIT = 8 МГц. */
+       чтение SCR (ACMD51). Частота на этом шаге = SDIO_CLOCK_DIV_INIT = 8 МГц.
+
+       Флаги SDIO снимаются ЯВНО, и STA печатается до и после: переход в 4 бит
+       в HAL 1.28.3 не использует DMA вообще — HAL_SD_ConfigWideBusOperation ->
+       SD_WideBus_Enable -> SD_FindSCR (stm32f4xx_hal_sd.c:3005..3045,
+       3101..3194) настраивает DPSM без SDIO_DCTRL_DMAEN и читает FIFO опросом
+       SDIO_ReadFIFO(), поэтому Alignment потока DMA2_Stream6 на этот шаг
+       влиять не может. Решающий факт: цикл SD_FindSCR выходит по любому из
+       RXOVERR|DCRCFAIL|DTIMEOUT (stm32f4xx_hal_sd.c:3139) и объявляет
+       HAL_SD_ERROR_DATA_TIMEOUT, если флаг залилcя от РАННИХ фаз: CMD9/CMD10
+       (CSD/CID) читаются SDMMC_GetCmdResp2(), которая снимает только
+       SDIO_STATIC_CMD_FLAGS, т.е. командные биты (stm32f4xx_ll_sdmmc.c:1359),
+       а дата-флаги остаются висеть в STA. Без очистки залипший DTIMEOUT даёт
+       ложный отказ до того, как карта успела ответить на ACMD51.
+
+       Разбор ErrorCode 0xC = 0x8 | 0x4 = SDMMC_ERROR_DATA_TIMEOUT |
+       SDMMC_ERROR_CMD_RSP_TIMEOUT (stm32f4xx_ll_sdmmc.h:134-135), а НЕ
+       TX_UNDERRUN (0x10): 0x8 приносит SD_FindSCR, 0x4 — безусловный CMD16(512)
+       в конце HAL_SD_ConfigWideBusOperation (stm32f4xx_hal_sd.c:2301..2309),
+       который выполняется и после неудачи перехода.
+       Биты STA (stm32f405xx.h:10912..10976): 0 CCRCFAIL, 1 DCRCFAIL, 2 CTIMEOUT,
+       3 DTIMEOUT, 4 TXUNDERR, 5 RXOVERR, 6 CMDREND, 8 DATAEND, 10 DBCKEND,
+       11 CMDACT, 12 TXACT, 13 RXACT, 21 RXDAVL. */
+    __HAL_SD_CLEAR_FLAG(&g_hsd, SDIO_STATIC_FLAGS);
+    bsp_uart_printf("[SDIO] STA before WideBus: 0x%X\r\n", (unsigned int)SDIO->STA);
+
     status = HAL_SD_ConfigWideBusOperation(&g_hsd, SDIO_BUS_WIDE_4B);
+
+    /* Печатается ДО разбора status: при отказе STA важнее всего */
+    bsp_uart_printf("[SDIO] STA after WideBus: 0x%X\r\n", (unsigned int)SDIO->STA);
+
     if (status != HAL_OK) {
         bsp_uart_printf("[SDIO] WideBus failed. Status: %d, ErrorCode: 0x%X\r\n",
                         (int)status, (unsigned int)g_hsd.ErrorCode);
