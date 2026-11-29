@@ -28,11 +28,13 @@ extern "C" {
 #define BSP_SDIO_BLOCKS_PER_WRITE 8u
 
 /**
- * Инициализация SDIO + DMA2 Stream6/CH4 + NVIC (SDIO_IRQn, DMA2_Stream6_IRQn),
- * инициализация карты (HAL_SD_Init) и переход в 4-битный режим
- * (HAL_SD_ConfigWideBusOperation). Повторный вызов после успеха — ничего не
+ * Инициализация SDIO + DMA2 Stream6/CH4 + NVIC (SDIO_IRQn, DMA2_Stream6_IRQn)
+ * и инициализация карты (HAL_SD_Init). Переход в 4-битный режим
+ * (HAL_SD_ConfigWideBusOperation) временно выключен переключателем
+ * BSP_SDIO_WIDE_BUS в bsp_sdio.c (расследование STBITERR на ACMD51):
+ * карта работает в 1 бит. Повторный вызов после успеха — ничего не
  * делает и возвращает true.
- * true — карта отвечает, 4-битный режим включён; false — любой сбой SDIO/карты.
+ * true — карта отвечает, переносы идут на 24 МГц; false — любой сбой SDIO/карты.
  */
 bool bsp_sdio_init(void);
 

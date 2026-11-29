@@ -32,6 +32,11 @@
 #define SDIO_CMD_PORT GPIOD
 #define SDIO_CMD_PIN GPIO_PIN_2
 
+/* Стандартный блок карты (Docs/03 §2). В HAL это BLOCKSIZE = 512U
+   (stm32f4xx_hal_sd.c:289), но define локален .c-файлу HAL и в заголовки
+   не вынесен — для явного SDMMC_CmdBlockLength() в BSP нужна своя копия */
+#define SDIO_CARD_BLOCK_SIZE 512u
+
 /* Card Detect слота (Docs/01 §2 "Card Detect": вход, обязательно GPIO_PULLUP,
    карта вставлена = HIGH). Механический переключатель слота NC-типа: без
    карты пин замкнут на GND. */
@@ -58,6 +63,46 @@
    следующий шаг: окно SDIO-таймаутов данных и фронты на дорогах слота
    становятся в 20 раз длиннее по времени, чем на 8 МГц. */
 #define SDIO_CLOCK_DIV_INIT ((uint32_t)SDIO_INIT_CLK_DIV)
+
+/* ---------------------------------------------------------------
+ * ДИАГНОСТИКА (SDIO-расследование, STBITERR на ACMD51)
+ *
+ * 1 = пробовать HAL_SD_ConfigWideBusOperation() (4 бит).
+ * 0 = пропустить WideBus полностью, работать в 1 бит.
+ *
+ * НАЙДЕННЫЙ КОРЕНЬ ПРОБЛЕМЫ (по исходнику HAL 1.28.3 этой сборки):
+ * hsd->Init.BusWide = SDIO_BUS_WIDE_4B приводит к тому, что static
+ * SD_InitCard() в КОНЦЕ лесенки выполняет
+ *   SDIO_Init(hsd->Instance, hsd->Init)   (stm32f4xx_hal_sd.c:2752)
+ * и CLKCR.WIDBUS (биты 12:11) ставится = 01 (4 бит) ДО того, как карта
+ * переключена командой ACMD6. Сам ACMD6 оттуда же, НО ПОСЛЕ чтения SCR:
+ * HAL_SD_ConfigWideBusOperation -> SD_WideBus_Enable -> СНАЧАЛА
+ * SD_FindSCR (stm32f4xx_hal_sd.c:3016 -> 3101): CMD16(8) + CMD55 +
+ * SDIO_ConfigData(DPSM = ON, ширина по CLKCR) + ACMD51, и только если SCR
+ * прочитан — CMD55+ACMD6 (3026..3033), и только затем SDIO_Init с
+ * BusWide = WideMode (2292..2298).
+ * Итог: чтение 64-бит SCR идёт DPSM в 4-битном режиме, когда карта ещё
+ * в 1 бит: стартовый бит на DAT0 не совпадает со стартовым условием
+ * 4-битного приёмника (по SD-спецификации старт 4 бит = DAT0='0' при
+ * '1' на DAT1; карта ведёт ТОЛЬКО DAT0, DAT1..3 висят на pull-up), окно
+ * старт-бита (data watchdog) истекает -> SDIO STA бит 9 STBITERR = 0x200.
+ * Далее по HAL: ветка STBITERR в SD_FindSCR (3157..3166) объявляет
+ * DATA_TIMEOUT (0x8) и снимает ТОЛЬКО DTIMEOUT -> STBITERR остаётся в STA
+ * (замер 0x200!), DPSM остаётся включённым; итоговый CMD16(512) после
+ * неудачного перехода (2301..2309) не получает ответа ->
+ * CMD_RSP_TIMEOUT (0x4). ErrorCode = 0x8|0x4 = 0xC. Это СОВСЕМ НЕ
+ * сигналная проблема: идентичный отказ при 24/8/0,4 МГц подтверждает,
+ * что виновна ширина шины в момент чтения SCR, а не фронты дорог.
+ *
+ * ДОКАТЕЛЬСТВО ЭТО: все эталонные BSP ST для F4 задают
+ * Init.BusWide = SDIO_BUS_WIDE_1B и лишь затем зовут
+ * HAL_SD_ConfigWideBusOperation(4B): stm324xg_eval_sd.c:104,
+ * stm32469i_discovery_sd.c:134, stm32412g_discovery_sd.c:103 и др.
+ * Следовательно: если нигде не указывать 4B в hsd->Init, SDIO остаётся
+ * в 1 бит на всей лесенке и на SCR, а 4 бит включается исключительно
+ * после успешного ACMD6.
+ * --------------------------------------------------------------- */
+#define BSP_SDIO_WIDE_BUS 0u
 
 /* DMA2 Stream 6 + Channel 4 = SDIO по матрице RM0090 (Docs/03 §1) */
 #define SDIO_DMA_INSTANCE DMA2_Stream6
@@ -163,6 +208,18 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
     HAL_NVIC_ClearPendingIRQ(DMA2_Stream6_IRQn);
     HAL_NVIC_SetPriority(DMA2_Stream6_IRQn, SDIO_DMA_IRQn_PRIORITY, 0u);
     HAL_NVIC_EnableIRQ(DMA2_Stream6_IRQn);
+
+    /* Диагностика (Action 1): HAL не даёт слабых точек между командами
+       лесенки CMD0..CMD7 — единственный hook до неё есть здесь: RCC SDIO
+       уже включён, пины настроены, но SD_PowerON ещё не запускался, карта
+       не запитана. STA обязан быть 0x0; ненулевой STA до лесенки — залипший
+       флаг предыдущего захода. POWER = 0 подтверждает, что питания карты
+       ещё нет. CLKCR здесь — ещё прежний (после SDIO_Init() из прошлой
+       попытки), его переписывает SDIO_Init(hsd->Instance, Init) внутри
+       HAL_SD_InitCard (stm32f4xx_hal_sd.c:2752). */
+    bsp_uart_printf("[SDIO] MspInit: POWER: 0x%X, CLKCR: 0x%X, DCTRL: 0x%X, STA: 0x%X\r\n",
+                    (unsigned int)SDIO->POWER, (unsigned int)SDIO->CLKCR,
+                    (unsigned int)SDIO->DCTRL, (unsigned int)SDIO->STA);
 }
 
 void HAL_SD_MspDeInit(SD_HandleTypeDef *hsd)
@@ -249,21 +306,36 @@ bool bsp_sdio_init(void)
     g_hsd.Init.ClockEdge = SDIO_CLOCK_EDGE_RISING;
     g_hsd.Init.ClockBypass = SDIO_CLOCK_BYPASS_DISABLE;
     g_hsd.Init.ClockPowerSave = SDIO_CLOCK_POWER_SAVE_DISABLE;
-    g_hsd.Init.BusWide = SDIO_BUS_WIDE_4B;
+    /* КЛЮЧЕВАЯ ПРАВКА (расследование STBITERR): 1 бит, не 4. static
+       SD_InitCard() применяет hsd->Init к CLKCR в конце лесенки
+       (stm32f4xx_hal_sd.c:2752); с BusWide = 4B SDIO переходил в 4 бит ДО
+       ACMD6, и SD_FindSCR читал SCR 4-битным DPSM у 1-битной карты ->
+       STBITERR (STA 0x200) на ACMD51. Эталонные BSP ST (stm324xg_eval_sd.c:104)
+       держат в hsd->Init только 1B; 4 бит включает сам
+       HAL_SD_ConfigWideBusOperation после успешного ACMD6
+       (stm32f4xx_hal_sd.c:2292..2298). См. блок DIAGNOSTIKA выше. */
+    g_hsd.Init.BusWide = SDIO_BUS_WIDE_1B;
     g_hsd.Init.HardwareFlowControl = SDIO_HARDWARE_FLOW_CONTROL_DISABLE;
-    /* Инициализация карты и переход в 4 бит — на 400 кГц
+    /* Инициализация карты — на 400 кГц
        (SDIO_CLOCK_DIV_INIT = SDIO_INIT_CLK_DIV = 118), не на 24 МГц: HAL
        применяет именно hsd->Init.ClockDiv к моменту ACMD51 + CMD55/ACMD6
        (см. define SDIO_CLOCK_DIV_INIT). Рабочие 24 МГц ставятся ниже, после
-       успешного переключения. */
+       успешной инициализации. */
     g_hsd.Init.ClockDiv = SDIO_CLOCK_DIV_INIT;
 
     /* Print ДО HAL_SD_Init: подтверждает, что до инициализации карты реально
        дошло, и что HAL_SD_MspInit() будет вызван. MspInit вызывается только
        при State == RESET (stm32f4xx_hal_sd.c:352-374); HAL_SD_STATE_RESET == 0,
        так что на первом заходе тут обязано быть 0. Не-ноль = MspInit (пины
-       PC8..PC12/PD2, DMA2 Stream6/CH4, NVIC) молча не выполняется. */
-    bsp_uart_printf("[SDIO] Calling HAL_SD_Init (State: %u, ClockDiv: %u)\r\n",
+       PC8..PC12/PD2, DMA2 Stream6/CH4, NVIC) молча не выполняется.
+       POWER/CLKCR/DCTRL до Init: на первом заходе RCC SDIO ещё не включён
+       (его включает MspInit ВНУТРИ HAL_SD_Init) — снимается то, что реально
+        читается: нули или остатки прошлой попытки. Раньше этого замера
+        момент питания/тактирования SDIO был слепой зоной. */
+    bsp_uart_printf("[SDIO] Before HAL_SD_Init: POWER: 0x%X, CLKCR: 0x%X, DCTRL: 0x%X\r\n",
+                    (unsigned int)SDIO->POWER, (unsigned int)SDIO->CLKCR,
+                    (unsigned int)SDIO->DCTRL);
+    bsp_uart_printf("[SDIO] Calling HAL_SD_Init (State: %u, ClockDiv: %u, BusWide: 1-bit)\r\n",
                     (unsigned int)g_hsd.State, (unsigned int)g_hsd.Init.ClockDiv);
 
     /* HAL_SD_Init() вызывает HAL_SD_MspInit(): пины, DMA2 Stream6/CH4, NVIC.
@@ -277,8 +349,8 @@ bool bsp_sdio_init(void)
        0x1000000 = INVALID_VOLTRANGE (OCR/ACMD41), 0x80000000 = TIMEOUT. */
     status = HAL_SD_Init(&g_hsd);
     if (status != HAL_OK) {
-        bsp_uart_printf("[SDIO] HAL_SD_Init failed. Status: %d, ErrorCode: 0x%X\r\n",
-                        (int)status, (unsigned int)g_hsd.ErrorCode);
+        bsp_uart_printf("[SDIO] HAL_SD_Init failed. Status: %d, ErrorCode: 0x%X, STA: 0x%X\r\n",
+                        (int)status, (unsigned int)g_hsd.ErrorCode, (unsigned int)SDIO->STA);
         return false;
     }
     if (g_sdio_msp_error) {
@@ -290,8 +362,42 @@ bool bsp_sdio_init(void)
         return false;
     }
 
+    /* РЕШАЮЩАЯ ПРОВЕРКА Action 1: HAL_SD_Init() при успехе ОБНУЛЯЕТ
+       ErrorCode (stm32f4xx_hal_sd.c:385) — т.е. ErrorCode == 0 здесь
+       означает, что CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD10, CMD7 и
+       финальный CMD16(512) из HAL_SD_InitCard (450) прошли ПОЛНОСТЬЮ.
+       Карта жива, проблема не в питании и не в CMD-лесенке.
+       Снимок регистров СРАЗУ после Init фиксирует состояние, в котором
+       карта осталась: CLKCR.WIDBUS (биты 12:11) — какой шириной SDIO
+       закрыл инициализацию, CLKDIV (биты 7:0) — с какой частотой,
+       DCTRL — активен ли DPSM после неудачных попыток прошлых прогонов,
+       STA — залипшие флаги (STBITERR = бит 9 = 0x200).
+       IDR (Action 3): в AF-режиме входной буфер продолжает отражать
+       уровень линии. В покое (карта запитана, передачи нет) CMD и
+       D0..D3 обязаны быть HIGH (pull-up: внутренний ~30..50 кОм
+       (stm32f4xx_hal_sd MspInit GPIO_PULLUP) параллельно с внешними
+       33 кОм на PC8/PD2).        LOW на любой из линий = КЗ/обрыв дорожки или карта держит DAT0 busy —
+       это исключает «слишком сильную подтяжку»:
+       карточный выход 4 мА продавит любые 33 кОм, а STBITERR — флаг
+       DPSM-приёмника, он не возникает от подтяжки CMD. */
+    bsp_uart_printf("[SDIO] HAL_SD_Init OK: ErrorCode: 0x%X, STA: 0x%X\r\n",
+                    (unsigned int)g_hsd.ErrorCode, (unsigned int)SDIO->STA);
+    bsp_uart_printf("[SDIO] After Init: POWER: 0x%X, CLKCR: 0x%X (WIDBUS: %u, CLKDIV: %u), DCTRL: 0x%X\r\n",
+                    (unsigned int)SDIO->POWER, (unsigned int)SDIO->CLKCR,
+                    (unsigned int)((SDIO->CLKCR >> 11) & 0x3u),
+                    (unsigned int)(SDIO->CLKCR & 0xFFu),
+                    (unsigned int)SDIO->DCTRL);
+    bsp_uart_printf("[SDIO] Line idle: GPIOC IDR: 0x%X (D0..D3 bits 8..11, CK bit 12), GPIOD IDR: 0x%X (CMD bit 2)\r\n",
+                    (unsigned int)GPIOC->IDR, (unsigned int)GPIOD->IDR);
+
+#if BSP_SDIO_WIDE_BUS
     /* CMD55 + ACMD6 (BUS_WIDTH[3:2] = 01) — сам переход в 4 бит и предварительное
        чтение SCR (ACMD51). Частота на этом шаге = SDIO_CLOCK_DIV_INIT = 400 кГц.
+       С hsd->Init.BusWide = 1B (правка выше) SDIO на этом шаге 1-битный:
+       SCR читается той же шириной, в которой находится карта, STBITERR больше
+       неоткуда взяться; 4 бит применится к CLKCR только внутри
+       HAL_SD_ConfigWideBusOperation после успешного ACMD6
+       (stm32f4xx_hal_sd.c:2292..2298).
 
        Флаги SDIO снимаются ЯВНО, и STA печатается до и после: переход в 4 бит
        в HAL 1.28.3 не использует DMA вообще — HAL_SD_ConfigWideBusOperation ->
@@ -333,14 +439,46 @@ bool bsp_sdio_init(void)
                         (int)status, (unsigned int)g_hsd.ErrorCode);
         return false;
     }
+#else
+    /* Action 2: WideBus ПРОПУСКАЕМ полностью (BSP_SDIO_WIDE_BUS = 0).
+       Карта уже инициализирована лесенкой CMD0..CMD7 на 400 кГц в 1 бит и
+       HAL_SD_Init вернул HAL_OK — это единственный способ проверить, что
+       проблема была чисто в переходе на 4 бит: если f_mount() смонтирует
+       том на чтении CMD17/ACMD18 в 1 бит, карта жива, и разбирать надо
+       только последовательность ACMD51/ACMD6.
 
-    bsp_uart_printf("[SDIO] Switching to 24 MHz after WideBus\r\n");
+       Дополнительно: лесенка HAL_SD_InitCard заканчивала каждый прогон
+       явным CMD16(512) (stm32f4xx_hal_sd.c:450), а HAL_SD_ConfigWideBusOperation
+       при отказе оставлял карту после CMD16(8) внутри SD_FindSCR
+       (stm32f4xx_hal_sd.c:3111). Без перехода в 4 бит никто блок-сайз не
+       восстанавливает — ставим 512 ЯВНО, иначе первая же CMD17/CMD24
+       читала бы/писала бы по 8-байтовый блок-сайз карты. Возврат
+       SDMMC_ERROR_ILLEGAL_CMD от SDMMC_CmdBlockLength(512) — это потерянный
+       ответ на CMD16 (карта залипла в состоянии передачи после прошлых
+       STBITERR-прогонов): сорвать через HAL_SD_Abort() и вернуть false,
+       main.c отмигает код 2 (Docs/06 §3) — молчаливой записи с неверным
+       блок-сайзом не будет. */
+    bsp_uart_printf("[SDIO] Skipping WideBus. Card initialized in 1-bit mode at 400 kHz.\r\n");
 
-    /* Рабочая частота переносов — SDIO_CK = 24 МГц (Docs/01 §2, Docs/03 §2.2).
-       HAL_SD_ConfigWideBusOperation в конце применяет SDIO_Init(hsd->Instance,
-       Init) со значением hsd->Init.ClockDiv = 118 (stm32f4xx_hal_sd.c:2291..2298),
-       т.е. карта осталась на 400 кГц, а HAL_SD_WriteBlocks_DMA() делитель больше
-       не меняет — 24 МГц обязан выставить BSP.
+    uint32_t errorstate;
+
+    errorstate = SDMMC_CmdBlockLength(SDIO, SDIO_CARD_BLOCK_SIZE);
+    if (errorstate != HAL_SD_ERROR_NONE) {
+        bsp_uart_printf("[SDIO] CMD16(512) failed. ErrorState: 0x%X, STA: 0x%X\r\n",
+                        (unsigned int)errorstate, (unsigned int)SDIO->STA);
+        (void)HAL_SD_Abort(&g_hsd);
+        return false;
+    }
+#endif
+
+    /* Action 4: рабочая частота переносов — SDIO_CK = 24 МГц (Docs/01 §2,
+       Docs/03 §2.2). HAL применяет ClockDiv = 118 (400 кГц) и в конце
+       ConfigWideBusOperation (stm32f4xx_hal_sd.c:2291..2298, WideBus=1), и в
+       SD_InitCard (2752, WideBus=0), т.е. карта осталась на 400 кГц, а
+       HAL_SD_ReadBlocks_DMA()/HAL_SD_WriteBlocks_DMA() делитель больше не
+       меняют — 24 МГц обязан выставить BSP. Для 1-битного режима это
+       законная частота Default Speed (максимум 25 МГц, SD-спецификация
+       физический слой), карта переключается на неё без команд.
 
        Это тот же LL-вызов, которым пользуется сам HAL (stm32f4xx_hal_sd.c:2752:
        SDIO_Init(hsd->Instance, hsd->Init)): MODIFY_REG по CLKCR_CLEAR_MASK
@@ -361,10 +499,14 @@ bool bsp_sdio_init(void)
     g_sdio_ready = true;
 
     /* CLKCR (stm32f405xx.h:10768..10791): биты 7:0 = CLKDIV[7:0] (0 ->
-       48/(0+2) = 24 МГц), бит 8 = CLKEN, биты 12:11 = WIDBUS[1:0] (01 -> 4 бит).
-       Строка нужна, чтобы частота и ширина были фактом из регистра, а не
-       предположением */
+       48/(0+2) = 24 МГц), бит 8 = CLKEN, биты 12:11 = WIDBUS[1:0]
+       (00 -> 1 бит). Строка нужна, чтобы частота и ширина были фактом из
+       регистра, а не предположением: WIDBUS обязан быть 00 в этом прогоне */
+#if BSP_SDIO_WIDE_BUS
     bsp_uart_printf("[SDIO] OK: 4-bit, 24 MHz, CLKCR: 0x%X, ErrorCode: 0x%X\r\n",
+#else
+    bsp_uart_printf("[SDIO] OK: 1-bit, 24 MHz, CLKCR: 0x%X, ErrorCode: 0x%X\r\n",
+#endif
                     (unsigned int)g_hsd.Instance->CLKCR, (unsigned int)g_hsd.ErrorCode);
 
     return true;
