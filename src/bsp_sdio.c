@@ -1,8 +1,10 @@
 /**
  * bsp_sdio.c — MicroSD на SDIO 4-bit + DMA2 Stream6/Channel 4 (Docs/03 §1-2).
  *
- * Тактирование SDIOCLK = PLL48CK 48 МГц (PLLQ = 7, main.c), SDIO_CK = 48 / (0 + 2)
- * = 24 МГц (Docs/01 §2, Docs/03 §2).
+ * Тактирование SDIOCLK = PLL48CK 48 МГц (PLLQ = 7, main.c). Инициализация карты
+ * и переход в 4 бит идут на SDIO_CK = 48 / (118 + 2) = 400 кГц
+ * (SDIO_CLOCK_DIV_INIT = SDIO_INIT_CLK_DIV), переносы данных — на
+ * 48 / (0 + 2) = 24 МГц (Docs/01 §2, Docs/03 §2.2).
  *
  * Приоритеты (Docs/03 §1): приоритет самого DMA-потока SDIO = MEDIUM, т.е.
  * строго ниже SPI1_RX/SPI1_TX (VERY_HIGH) — это про арбитраж DMA2, а не про
@@ -40,17 +42,22 @@
    частота переносов данных (Docs/01 §2, Docs/03 §2.2) */
 #define SDIO_CLOCK_DIV 0u
 
-/* Делитель для инициализации карты и перехода в 4 бит: 48 МГц / (4 + 2) =
-   8 МГц. Проверено по вендорскому HAL 1.28.3: SDIO_Init(hsd->Instance,
-   hsd->Init) вызывается в КОНЦЕ лесенки инициализации (SD_InitCard,
-   stm32f4xx_hal_sd.c:2752), т.е. ровно с этим ClockDiv работают ACMD51 (чтение
-   SCR в SD_FindSCR) и CMD55+ACMD6 (сам переход в 4 бит) внутри
-   HAL_SD_ConfigWideBusOperation (stm32f4xx_hal_sd.c:2260..2298). На 24 МГц эта
-   фаза обрывалась по DTIMEOUT: ErrorCode 0x8 = SDMMC_ERROR_DATA_TIMEOUT, а не
-   0x4 = CMD_RSP_TIMEOUT (stm32f4xx_ll_sdmmc.h:134-135). Таймаут данных SDIO
-   считается в тактах SDIO_CK, поэтому понижение SDIO_CK растягивает окно
-   DTIMEOUT в реальном времени. */
-#define SDIO_CLOCK_DIV_INIT 4u
+/* Делитель фазы инициализации и перехода в 4 бит — тот же, которым HAL держит
+   лесенку CMD0..CMD7: SDIO_INIT_CLK_DIV = 0x76 = 118 ->
+   SDIO_CK = 48 / (118 + 2) = 400 кГц (stm32f4xx_ll_sdmmc.h:723-724).
+   Проверено по вендорскому HAL 1.28.3: SDIO_Init(hsd->Instance, hsd->Init)
+   вызывается в КОНЦЕ лесенки (SD_InitCard, stm32f4xx_hal_sd.c:2752), т.е. ровно
+   этим ClockDiv работают ACMD51 (чтение SCR в SD_FindSCR) и CMD55+ACMD6 (сам
+   переход в 4 бит) внутри HAL_SD_ConfigWideBusOperation
+   (stm32f4xx_hal_sd.c:2260..2298).
+   Хронология сбоя: 24 МГц -> ErrorCode 0x8; 8 МГц -> 0xC при STA = 0x200.
+   0x200 = SDIO_STA_STBITERR (stm32f405xx.h:10939-10940), НЕ SDIOIT (бит 22).
+   В HAL ветка SD_FindSCR объявляет HAL_SD_ERROR_DATA_TIMEOUT по STBITERR тоже
+   (#if defined(SDIO_STA_STBITERR), stm32f4xx_hal_sd.c:3157..3165) и снимает при
+   этом только DTIMEOUT, поэтому STBITERR остаётся висеть в STA. 400 кГц —
+   следующий шаг: окно SDIO-таймаутов данных и фронты на дорогах слота
+   становятся в 20 раз длиннее по времени, чем на 8 МГц. */
+#define SDIO_CLOCK_DIV_INIT ((uint32_t)SDIO_INIT_CLK_DIV)
 
 /* DMA2 Stream 6 + Channel 4 = SDIO по матрице RM0090 (Docs/03 §1) */
 #define SDIO_DMA_INSTANCE DMA2_Stream6
@@ -244,10 +251,11 @@ bool bsp_sdio_init(void)
     g_hsd.Init.ClockPowerSave = SDIO_CLOCK_POWER_SAVE_DISABLE;
     g_hsd.Init.BusWide = SDIO_BUS_WIDE_4B;
     g_hsd.Init.HardwareFlowControl = SDIO_HARDWARE_FLOW_CONTROL_DISABLE;
-    /* Инициализация карты и переход в 4 бит — на 8 МГц (SDIO_CLOCK_DIV_INIT),
-       не на 24 МГц: HAL применяет именно hsd->Init.ClockDiv к моменту ACMD51 +
-       CMD55/ACMD6 (см. define SDIO_CLOCK_DIV_INIT). Рабочие 24 МГц ставятся
-       ниже, после успешного переключения. */
+    /* Инициализация карты и переход в 4 бит — на 400 кГц
+       (SDIO_CLOCK_DIV_INIT = SDIO_INIT_CLK_DIV = 118), не на 24 МГц: HAL
+       применяет именно hsd->Init.ClockDiv к моменту ACMD51 + CMD55/ACMD6
+       (см. define SDIO_CLOCK_DIV_INIT). Рабочие 24 МГц ставятся ниже, после
+       успешного переключения. */
     g_hsd.Init.ClockDiv = SDIO_CLOCK_DIV_INIT;
 
     /* Print ДО HAL_SD_Init: подтверждает, что до инициализации карты реально
@@ -260,9 +268,9 @@ bool bsp_sdio_init(void)
 
     /* HAL_SD_Init() вызывает HAL_SD_MspInit(): пины, DMA2 Stream6/CH4, NVIC.
        Внутри: CMD0/8/ACMD41/CMD2/CMD3/CMD9/CMD10/CMD7 на 400 кГц
-       (SDIO_INIT_CLK_DIV = 0x76, stm32f4xx_ll_sdmmc.h:724), и только в конце
-       SD_InitCard() применяет hsd->Init целиком, т.е. наши 8 МГц
-       (stm32f4xx_hal_sd.c:2752). Дальше лесенки работают на 8 МГц.
+       (SDIO_INIT_CLK_DIV = 0x76, stm32f4xx_ll_sdmmc.h:724), и в конце
+       SD_InitCard() применяет hsd->Init целиком (stm32f4xx_hal_sd.c:2752) —
+       теперь это тот же 400 кГц, т.е. частота на всей инициализации одинакова.
        ErrorCode — маска SDMMC_ERROR_* (stm32f4xx_ll_sdmmc.h:132..166):
        0x1 = CMD_CRC_FAIL, 0x4 = CMD_RSP_TIMEOUT (карта молчит на команду),
        0x8 = DATA_TIMEOUT (карта молчит на данных), 0x2000 = ILLEGAL_CMD,
@@ -283,7 +291,7 @@ bool bsp_sdio_init(void)
     }
 
     /* CMD55 + ACMD6 (BUS_WIDTH[3:2] = 01) — сам переход в 4 бит и предварительное
-       чтение SCR (ACMD51). Частота на этом шаге = SDIO_CLOCK_DIV_INIT = 8 МГц.
+       чтение SCR (ACMD51). Частота на этом шаге = SDIO_CLOCK_DIV_INIT = 400 кГц.
 
        Флаги SDIO снимаются ЯВНО, и STA печатается до и после: переход в 4 бит
        в HAL 1.28.3 не использует DMA вообще — HAL_SD_ConfigWideBusOperation ->
@@ -292,21 +300,27 @@ bool bsp_sdio_init(void)
        SDIO_ReadFIFO(), поэтому Alignment потока DMA2_Stream6 на этот шаг
        влиять не может. Решающий факт: цикл SD_FindSCR выходит по любому из
        RXOVERR|DCRCFAIL|DTIMEOUT (stm32f4xx_hal_sd.c:3139) и объявляет
-        HAL_SD_ERROR_DATA_TIMEOUT, если флаг залился от РАННИХ фаз: CMD9/CMD10
+       HAL_SD_ERROR_DATA_TIMEOUT, если флаг залился от РАННИХ фаз: CMD9/CMD10
        (CSD/CID) читаются SDMMC_GetCmdResp2(), которая снимает только
        SDIO_STATIC_CMD_FLAGS, т.е. командные биты (stm32f4xx_ll_sdmmc.c:1359),
-       а дата-флаги остаются висеть в STA. Без очистки залипший DTIMEOUT даёт
+       а дата-флаги остаются висеть в STA. Без очистки залипший флаг даёт
        ложный отказ до того, как карта успела ответить на ACMD51.
 
-       Разбор ErrorCode 0xC = 0x8 | 0x4 = SDMMC_ERROR_DATA_TIMEOUT |
+       STBITERR снимается ОТДЕЛЬНО: в SDIO_STATIC_FLAGS его нет
+       (stm32f4xx_ll_sdmmc.h:623-626), зато ветка проверки SD_FindSCR трактует
+       STBITERR как HAL_SD_ERROR_DATA_TIMEOUT и гасит при этом только DTIMEOUT
+       (#if defined(SDIO_STA_STBITERR), stm32f4xx_hal_sd.c:3157..3166). Замер
+       STA = 0x200 после отказа — это именно STBITERR (бит 9), он не был снят
+       ни HAL'ом, ни нашей очисткой, и на следующем заходе снова выдал бы 0x8.
+       Итого ErrorCode 0xC = 0x8 | 0x4 = SDMMC_ERROR_DATA_TIMEOUT |
        SDMMC_ERROR_CMD_RSP_TIMEOUT (stm32f4xx_ll_sdmmc.h:134-135), а НЕ
-       TX_UNDERRUN (0x10): 0x8 приносит SD_FindSCR, 0x4 — безусловный CMD16(512)
-       в конце HAL_SD_ConfigWideBusOperation (stm32f4xx_hal_sd.c:2301..2309),
-       который выполняется и после неудачи перехода.
-       Биты STA (stm32f405xx.h:10912..10976): 0 CCRCFAIL, 1 DCRCFAIL, 2 CTIMEOUT,
-       3 DTIMEOUT, 4 TXUNDERR, 5 RXOVERR, 6 CMDREND, 8 DATAEND, 10 DBCKEND,
-       11 CMDACT, 12 TXACT, 13 RXACT, 21 RXDAVL. */
-    __HAL_SD_CLEAR_FLAG(&g_hsd, SDIO_STATIC_FLAGS);
+       TX_UNDERRUN (0x10): 0x8 приносит SD_FindSCR по STBITERR, 0x4 — безусловный
+       CMD16(512) в конце HAL_SD_ConfigWideBusOperation (stm32f4xx_hal_sd.c
+       :2301..2309), который выполняется и после неудачи перехода.
+       Биты STA (stm32f405xx.h:10912..10982): 0 CCRCFAIL, 1 DCRCFAIL, 2 CTIMEOUT,
+       3 DTIMEOUT, 4 TXUNDERR, 5 RXOVERR, 6 CMDREND, 8 DATAEND, 9 STBITERR,
+       10 DBCKEND, 11 CMDACT, 12 TXACT, 13 RXACT, 21 RXDAVL, 22 SDIOIT. */
+    __HAL_SD_CLEAR_FLAG(&g_hsd, (SDIO_STATIC_FLAGS | SDIO_FLAG_STBITERR));
     bsp_uart_printf("[SDIO] STA before WideBus: 0x%X\r\n", (unsigned int)SDIO->STA);
 
     status = HAL_SD_ConfigWideBusOperation(&g_hsd, SDIO_BUS_WIDE_4B);
@@ -320,13 +334,13 @@ bool bsp_sdio_init(void)
         return false;
     }
 
-    bsp_uart_printf("[SDIO] 4-bit Bus OK at 8 MHz. Switching to 24 MHz...\r\n");
+    bsp_uart_printf("[SDIO] Switching to 24 MHz after WideBus\r\n");
 
     /* Рабочая частота переносов — SDIO_CK = 24 МГц (Docs/01 §2, Docs/03 §2.2).
        HAL_SD_ConfigWideBusOperation в конце применяет SDIO_Init(hsd->Instance,
-       Init) со значением hsd->Init.ClockDiv = 4 (stm32f4xx_hal_sd.c:2291..2298),
-       т.е. карта осталась на 8 МГц, а HAL_SD_WriteBlocks_DMA() делитель больше не
-       меняет — 24 МГц обязан выставить BSP.
+       Init) со значением hsd->Init.ClockDiv = 118 (stm32f4xx_hal_sd.c:2291..2298),
+       т.е. карта осталась на 400 кГц, а HAL_SD_WriteBlocks_DMA() делитель больше
+       не меняет — 24 МГц обязан выставить BSP.
 
        Это тот же LL-вызов, которым пользуется сам HAL (stm32f4xx_hal_sd.c:2752:
        SDIO_Init(hsd->Instance, hsd->Init)): MODIFY_REG по CLKCR_CLEAR_MASK
