@@ -201,8 +201,9 @@ void TIM2_IRQHandler(void)
  * «Сброс при сбое SPI/DMA», аудит M1 BUG-4). Работает только при ERRIE в
  * SPI1->CR2 — подробности в комментарии bsp_capture_dma_init().
  * Колбэков HAL_SPI_* в прошивке нет, поэтому счётчик сбоя захвата растёт там,
- * где его видно: по флагам DMA2 Stream0 -> bsp_capture_error_raise(), а рост
- * bsp_capture_error_count() главный цикл печатает строкой [RUN] WARN.
+ * где его видно: по флагам DMA2 Stream0 -> bsp_capture_error_raise() (ставит
+ * код 3, CAPTURE_ERR_DMA_HW), а рост bsp_capture_error_count() главный цикл
+ * печатает строкой [RUN] ERR с этим кодом — только на изменение счётчика.
  */
 void SPI1_IRQHandler(void)
 {

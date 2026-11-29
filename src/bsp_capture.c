@@ -75,6 +75,35 @@ static uint8_t g_tx_dummy[BSP_CAPTURE_MAX_LEN] __attribute__((section(".d1ram"),
 static volatile uint32_t g_capture_errors;
 static volatile uint32_t g_capture_skip_frames;
 
+/* Код последнего сбоя захвата (diagnosis, этап M1). Пишет capture_fail(),
+   читает bsp_capture_last_error(). Счётчик g_capture_errors отвечает на
+   вопрос «сколько раз», код — на вопрос «почему именно». */
+static volatile uint32_t g_last_capture_error;
+
+/* Коды capture_fail():
+   1  — HAL_SPI_Transmit (командный байт 0xA4, CS = 0) не прошёл (timeout)
+   2  — HAL_DMA_Start_IT отказал (RX- или TX-поток: HAL_BUSY/HAL_ERROR)
+   3  — аппаратная ошибка DMA-потока (TEIF/FEIF/DMEIF потока 0,
+        DMA2_Stream0_IRQHandler -> bsp_capture_error_raise(), stm32f4xx_it.c)
+   4  — ring_push_sample: кольцо приёмных сэмплов переполнено
+   5  — bsp_capture_start_dma(dest_buf == NULL)
+   6  — Quiesce: бит EN потока не сбросился за CAPTURE_DISABLE_GUARD
+   7  — drv_bmi160_get_fifo_length вернул 0xFFFF (SPI1-чтение 0x22..0x23
+        сбой/таймаут)
+   8  — HAL_DMA_Init() на потоках захвата не прошёл (этап init)
+   9  — TC потока 0 без принятой транзакции (dest/len не установлены)
+   10 — bsp_capture_parse_fifo: buf == NULL || len == 0 */
+#define CAPTURE_ERR_SPI_CMD_TX 1u
+#define CAPTURE_ERR_DMA_START 2u
+#define CAPTURE_ERR_DMA_HW 3u
+#define CAPTURE_ERR_RING_FULL 4u
+#define CAPTURE_ERR_NULL_BUF 5u
+#define CAPTURE_ERR_QUIESCE 6u
+#define CAPTURE_ERR_FIFO_LEN_SPI 7u
+#define CAPTURE_ERR_DMA_INIT 8u
+#define CAPTURE_ERR_TC_NO_TXN 9u
+#define CAPTURE_ERR_PARSE_ARGS 10u
+
 /* SENSOR_OVR: FIFO датчика >= 1015 байт (Docs/02 §4 п.3). Счётчик живёт здесь,
    наружу — bsp_capture_sensor_ovr_count(); войдёт в заголовок блока VLOG
    на этапе контейнера (Docs/04 §3). */
@@ -89,14 +118,17 @@ static uint16_t g_capture_accepted_len;
    DMA2_Stream0_IRQHandler (TC или ошибка). См. bsp_capture.h */
 volatile bool g_dma_busy = false;
 
-static void capture_fail(void)
+static void capture_fail(uint32_t code)
 {
+    g_last_capture_error = code;
     g_capture_errors++;
 }
 
 void bsp_capture_error_raise(void)
 {
-    capture_fail();
+    /* Вызывается из DMA2_Stream0_IRQHandler по TEIF0/FEIF0/DMEIF0 —
+       аппаратная ошибка потока (код 3) */
+    capture_fail(CAPTURE_ERR_DMA_HW);
 }
 
 /**
@@ -170,7 +202,7 @@ void bsp_capture_dma_init(void)
     g_hdma_spi1_rx.Init.Priority = CAPTURE_DMA_PRIORITY;
     g_hdma_spi1_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
     if (HAL_DMA_Init(&g_hdma_spi1_rx) != HAL_OK) {
-        capture_fail();
+        capture_fail(CAPTURE_ERR_DMA_INIT);
         return;
     }
 
@@ -186,7 +218,7 @@ void bsp_capture_dma_init(void)
     g_hdma_spi1_tx.Init.Priority = CAPTURE_DMA_PRIORITY;
     g_hdma_spi1_tx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
     if (HAL_DMA_Init(&g_hdma_spi1_tx) != HAL_OK) {
-        capture_fail();
+        capture_fail(CAPTURE_ERR_DMA_INIT);
         return;
     }
 
@@ -264,7 +296,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
     }
 
     if (dest_buf == NULL) {
-        capture_fail();
+        capture_fail(CAPTURE_ERR_NULL_BUF);
         return false;
     }
 
@@ -274,7 +306,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
     SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
     if (!capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS) ||
         !capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS)) {
-        capture_fail();
+        capture_fail(CAPTURE_ERR_QUIESCE);
         return false;
     }
     capture_flush_spi_rx();
@@ -284,7 +316,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
     if (fifo_bytes == BMI160_FIFO_LENGTH_SPI_ERROR) {
         /* 0xFFFF: линия SPI1 сдохла — вычитку не запускаем, но сбой засчитан
            (запрет тихих отказов), а не проигнорирован */
-        capture_fail();
+        capture_fail(CAPTURE_ERR_FIFO_LEN_SPI);
         return false;
     }
     if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
@@ -318,7 +350,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
         drv_bmi160_cs_write(false);
         capture_flush_spi_rx();
         g_dma_busy = false;
-        capture_fail();
+        capture_fail(CAPTURE_ERR_SPI_CMD_TX);
         return false;
     }
 
@@ -352,7 +384,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
         g_capture_accepted_len = 0u;
         g_capture_dest = NULL;
         g_dma_busy = false;
-        capture_fail();
+        capture_fail(CAPTURE_ERR_DMA_START);
         return false;
     }
 
@@ -364,7 +396,7 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
         g_capture_accepted_len = 0u;
         g_capture_dest = NULL;
         g_dma_busy = false;
-        capture_fail();
+        capture_fail(CAPTURE_ERR_DMA_START);
         return false;
     }
 
@@ -392,7 +424,7 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
     uint16_t i = 0u;
 
     if (buf == NULL || len == 0u) {
-        capture_fail();
+        capture_fail(CAPTURE_ERR_PARSE_ARGS);
         return;
     }
 
@@ -414,7 +446,7 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
             z = (int16_t)((uint16_t)buf[i + 5u] | ((uint16_t)buf[i + 6u] << 8));
 
             if (!ring_push_sample(x, y, z)) {
-                capture_fail();
+                capture_fail(CAPTURE_ERR_RING_FULL);
                 return;
             }
             i = (uint16_t)(i + 7u);
@@ -450,7 +482,7 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
 void bsp_capture_parse_last_packet(void)
 {
     if (g_capture_dest == NULL || g_capture_accepted_len == 0u) {
-        capture_fail(); /* TC без принятой транзакции: состояние буфера неизвестно */
+        capture_fail(CAPTURE_ERR_TC_NO_TXN); /* TC без принятой транзакции: состояние буфера неизвестно */
         return;
     }
 
@@ -475,6 +507,11 @@ uint32_t bsp_capture_skip_frame_count(void)
 uint32_t bsp_capture_error_count(void)
 {
     return g_capture_errors;
+}
+
+uint32_t bsp_capture_last_error(void)
+{
+    return g_last_capture_error;
 }
 
 uint32_t bsp_capture_sensor_ovr_count(void)

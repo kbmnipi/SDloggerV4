@@ -54,8 +54,9 @@
  *
  * Сбой вычитки в рабочем цикле (аудит M1, BUG-5) НЕ переводит сессию в код 1:
  * транзакция потеряна локально, FIFO датчика на месте. Такой случай поднимает
- * bsp_capture_error_count() и печатается строкой "[RUN] WARN: capture errors",
- * захват продолжается.
+ * bsp_capture_error_count() и печатается строкой "[RUN] ERR: capture errors",
+ * ТОЛЬКО на изменение счётчика и с кодом bsp_capture_last_error()
+ * (расшифровка кодов — bsp_capture.h), захват продолжается.
  *
  * Контейнер VLOG (block_seq/CRC32), кнопка PC13 и запись по кольцу на этом
  * этапе сознательно НЕ подключаются.
@@ -301,10 +302,11 @@ int main(void)
     FRESULT fr;
     UINT bw;
 
-    /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем новый
-       уровень один раз и продолжаем работу — потеря одной транзакции не переводит
-       сессию в код 1. */
-    static uint32_t capture_errors_reported;
+    /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем ТОЛЬКО
+       при ИЗМЕНЕНИИ счётчика (стоп флуда [RUN]) и с конкретным кодом сбоя
+       bsp_capture_last_error() (расшифровка кодов — bsp_capture.h) — потеря
+       одной транзакции не переводит сессию в код 1. */
+    static uint32_t last_capture_err = 0u;
 
     bsp_meminit();
     HAL_Init();
@@ -498,6 +500,17 @@ int main(void)
                одного фрейма" (Docs/02 §4 п.3): буфер в обоих случаях не заполнялся,
                разбирать его по прежней длине нельзя (аудит M1, V1). */
             (void)bsp_capture_start_dma(spi_rx_buf);
+
+            /* [RUN] ERR — только на ИЗМЕНЕНИЕ счётчика (стоп флуда): рост
+               счётчика на каждой итерации печатался бы каждый цикл.
+               Код bsp_capture_last_error() говорит, ГДЕ именно сорвалось. */
+            uint32_t current_err = bsp_capture_error_count();
+            if (current_err != last_capture_err) {
+                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u\r\n",
+                                (unsigned int)current_err,
+                                (unsigned int)bsp_capture_last_error());
+                last_capture_err = current_err;
+            }
         }
 
         /* Разбор принятого пакета уже выполнен в DMA2_Stream0_IRQHandler через
@@ -508,16 +521,24 @@ int main(void)
         if (g_dma_done) {
             g_dma_done = false;
             HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+
+            /* Сбой мог родиться в прерывании TC (разбор пакета, код 4/9) уже
+               после проверки в блоке запуска — проверяем и здесь, по той же
+               схеме «только на изменение» */
+            uint32_t current_err = bsp_capture_error_count();
+            if (current_err != last_capture_err) {
+                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u\r\n",
+                                (unsigned int)current_err,
+                                (unsigned int)bsp_capture_last_error());
+                last_capture_err = current_err;
+            }
         }
 
-        /* Сбой вычитки (аудит M1, BUG-5): предупреждаем и продолжаем сессию.
-           Код 1 внутри рабочего цикла останавливал запись из-за одной потерянной
-           транзакции, тогда как FIFO датчика на месте и следующая вычитка
-           возможна. Фатальным сбой захвата остаётся только на этапе BOOT. */
-        if (bsp_capture_error_count() != capture_errors_reported) {
-            capture_errors_reported = bsp_capture_error_count();
-            bsp_uart_printf("[RUN] WARN: capture errors = %u\r\n",
-                            (unsigned int)capture_errors_reported);
-        }
+        /* Сбой вычитки (аудит M1, BUG-5): предупреждение печатается выше —
+           в блоках запуска и завершения, строго на изменение счётчика.
+           Код 1 внутри рабочего цикла НЕ ставим: он останавливал запись из-за
+           одной потерянной транзакции, тогда как FIFO датчика на месте и
+           следующая вычитка возможна. Фатальным сбой захвата остаётся только
+           на этапе BOOT. */
     }
 }

@@ -120,7 +120,7 @@ void bsp_capture_parse_last_packet(void);
 /**
  * Инкремент счётчика ошибок из DMA2_Stream0_IRQHandler (TEIF0/FEIF0/DMEIF0):
  * счётчик g_capture_errors статический в bsp_capture.c, наружу — только счётчик
- * и этот raising-хелпер.
+ * и этот raising-хелпер. Ставит код 3 (CAPTURE_ERR_DMA_HW).
  */
 void bsp_capture_error_raise(void);
 
@@ -137,6 +137,21 @@ uint32_t bsp_capture_skip_frame_count(void);
 
 /** Число сбоев инициализации/запуска вычитки (запрет тихих отказов). */
 uint32_t bsp_capture_error_count(void);
+
+/**
+ * Код последнего сбоя захвата (0 — сбоев ещё не было):
+ *   1  — HAL_SPI_Transmit (командный байт 0xA4) не прошёл
+ *   2  — HAL_DMA_Start_IT (RX или TX поток) отказал
+ *   3  — аппаратная ошибка DMA-потока (stm32f4xx_it.c)
+ *   4  — ring_push_sample: кольцо переполнено
+ *   5  — dest_buf == NULL
+ *   6  — Quiesce: EN потока не сбросился
+ *   7  — FIFO_LENGTH прочитан сбоем SPI (0xFFFF)
+ *   8  — HAL_DMA_Init() на потоках захвата не прошёл
+ *   9  — TC без принятой транзакции
+ *   10 — bsp_capture_parse_fifo: неверные аргументы
+ */
+uint32_t bsp_capture_last_error(void);
 
 /**
  * Число вычиток, при которых FIFO датчика был почти полон (fifo_bytes >= 1015,
