@@ -21,7 +21,9 @@
  *   13) tim2_10ms_init()           — TIM2 флаг страховочного опроса каждые 10 мс
  *                                    (Docs/01 §3, Docs/02 §4 "страховка")
  *   14) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
- *   15) bsp_iwdg_init()            — IWDG ~2 с: зависание = сброс (Docs/05 §2, аудит W-10);
+ *   15) bsp_iwdg_init()            — IWDG 8.0 с номинально (PSC 64 + RLR 4000),
+ *                                    наихудший 5.12 с при быстром LSI (Docs/05 §2.3,
+ *                                    аудит W-10, этап D1.1);
  *                                    сбой init — [BOOT] WARN, не фатален и не молчалив
  *   16) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
  *   17) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
@@ -36,6 +38,18 @@
  *   разбор фреймов и складывание в кольцо — В прерывании завершения DMA
  *   (bsp_capture_parse_last_packet), главный цикл только перезапускает вычитку.
  * Этот цикл так же удерживает весь путь захвата от линкерского --gc-sections.
+ *
+ * D1.3 потребитель (Docs/05 §2.2, находка B5): после теста открывается файл
+ * сессии, имя которого подбирает open_next_log_file() одним проходом корневого
+ * каталога (f_opendir + f_readdir, минимум свободного LOG_%04u.BIN,
+ * FA_CREATE_NEW | FA_WRITE — Docs/04 §1.1). Свободных имён нет → в UART строка
+ * NO_NAME, сессия не начинается, прибор остаётся в IDLE-сердцебиении 2.5 с
+ * (Docs/06 §3.2). Сам цикл потребителя (ring_block_ready -> CRC32 + f_write
+ * ровно 4096 Б -> подтверждение картой -> ring_advance_tail, f_sync раз в
+ * RUN_SYNC_BLOCKS_STEP блоков, конец места FR_OK при bw < 4096, лестница
+ * Docs/03 §2.6) на этом этапе НЕ реализован — это следующий шаг. Заголовок
+ * блока (block_seq/CRC32) и заголовок файла VLOG (первые 4096 Б + f_sync сразу
+ * после f_open, Docs/04 §1.2) подключаются вместе с ним.
  *
  * Индикация (Docs/06_error.md):
  *   карта смонтирована  -> 3 быстрые вспышки PB2
@@ -83,13 +97,20 @@
 #define ERROR_FLASH_OFF_MS 200u
 #define ERROR_CYCLE_MS 3000u
 
-/* Кормление watchdog внутри цикла вспышек ошибки (Docs/05 §2, аудит M1 W-10):
-   хвост цикла у кода 1 = 3000 - 400 = 2600 с лишним миллисекунд — длиннее
-   таймаута IWDG ~2 с. Без чанков мигающий прибор молча перезапускался бы на
-   каждом цикле ошибки. Вспышка — НЕ зависание: это штатная индикация по
-   Docs/06 §3, она обязана продолжаться бесконечно, поэтому watchdog кормится
-   дробными паузами не длиннее этого чанка. */
+/* Кормление watchdog внутри цикла вспышек ошибки обязательно по Docs/05 §2.3
+   (аудит M1 W-10): цикл мигания кормит IWDG изнутри, а не «проверяется на
+   таймаут». Хвост цикла у кода 1 = 3000 − 400 = 2600 мс; при IWDG 8.0 с
+   (наихудшие 5.12 с при быстром LSI, Docs/05 §2.3) он влезает в таймаут, но
+   запас обязан сохраняться: ни один интервал без кормления не превышает чанк
+   ниже. Вспышка — НЕ зависание: это штатная индикация по Docs/06 §3, она
+   обязана продолжаться бесконечно. */
 #define IWDG_BLINK_CHUNK_MS 500u
+
+/* IDLE-сердцебиение (Docs/05 §1: PB2 коротко мигает раз в 2.5 с). Нужно только
+   пути «нет свободного имени файла» (Docs/04 §1.1, Docs/06 §3.2): отдельного
+   LED-кода для него нет, прибор остаётся в IDLE. */
+#define IDLE_HEARTBEAT_ON_MS 100u
+#define IDLE_HEARTBEAT_OFF_MS 2400u /* 100 + 2400 = цикл 2.5 с (Docs/05 §1) */
 
 /* Быстрые вспышки подтверждения: карта смонтирована / тест записи пройден */
 #define MOUNT_OK_FLASHES 3u
@@ -97,7 +118,12 @@
 #define OK_FLASH_MS 100u
 
 /* Настольный тест: имя в 8.3 (_USE_LFN = 0 в ffconf.h) и один блок 4096 Б
-   = 8 секторов FatFs за один вызов f_write (Docs/03 §2) */
+   = 8 секторов FatFs за один вызов f_write (Docs/03 §2).
+   TEST.BIN — НЕ файл сессии (Docs/05 §3 M1), поэтому FA_CREATE_ALWAYS здесь
+   допустим как сброс тестового файла. Docs/04 §1.1 запрещает FA_CREATE_ALWAYS
+   для файла сессии (truncate, lib/FatFs/ff.c:3363) и относит правку этой
+   строки к этапу D1.6.
+   TODO (Docs/04 §1.1, Docs/01 §5.2): FA_CREATE_ALWAYS убирается на этапе D1.6. */
 #define TEST_FILE_NAME "TEST.BIN"
 #define TEST_WRITE_BYTES BSP_SDIO_BLOCK_BYTES
 
@@ -105,6 +131,31 @@
    константой, чтобы на PC было видно границу заголовка и сквозного счётчика */
 #define TEST_HEADER_BYTES 16u
 #define TEST_HEADER_FILL 0xAAu
+
+/* Именование файла сессии (Docs/04 §1.1, решение владельца): каждая сессия =
+   НОВЫЙ файл LOG_%04u.BIN (8.3, _USE_LFN = 0 в ffconf.h). Первое свободное
+   имя обязано находиться ОДНИМ проходом корневого каталога
+   (f_opendir + f_readdir) и открыться FA_CREATE_NEW | FA_WRITE.
+   Перебор 9999 вызовов f_stat запрещён (Docs/04 §1.1: каждый f_stat заново
+   сканирует корень — миллионы обращений к диску), FA_CREATE_ALWAYS запрещён
+   (truncate уже существующего лога, lib/FatFs/ff.c:3363). Свободных имён нет
+   (LOG_9999.BIN занят) — сессия не начинается, в UART строка NO_NAME,
+   отдельного LED-кода нет (Docs/06 §3.2). */
+#define LOG_NAME_PREFIX_LEN 4u  /* длина "LOG_" */
+#define LOG_NAME_DIGITS 4u      /* LOG_%04u.BIN */
+#define LOG_NAME_MIN_INDEX 1u
+#define LOG_NAME_MAX_INDEX 9999u
+#define LOG_NAME_BUFFER_SIZE 13u /* "LOG_" + 4 цифры + ".BIN" + '\0' */
+
+/* f_sync раз в 64 блока (Docs/05 §2.2: норматив интервала 10..25 с; при полной
+   скорости 1600 Гц 64 блока = 27.2 с — порог выбран владельцем; после обрыва
+   питания по имени файла доступны блоки до последнего f_sync). f_sync на каждом
+   блоке запрещён задачей: он убивает скорость записи */
+#define RUN_SYNC_BLOCKS_STEP 64u
+
+/* Период UART-отчёта "[RUN] Blocks written" (задача D1.3: каждые 100 блоков;
+   при полной скорости ~42.5 с) */
+#define RUN_LOG_BLOCKS_STEP 100u
 
 /* Тестовый блок 4096 байт. f_write -> disk_write -> HAL_SD_WriteBlocks_DMA,
    поэтому буфер обязан лежать в D1 SRAM и быть выровнен по 4 (Docs/01 §5,
@@ -121,6 +172,15 @@ static uint8_t test_block[TEST_WRITE_BYTES] __attribute__((section(".d1ram"), al
    (_ebss = _ed1ram, тот же растянутый диапазон). */
 static FATFS fs __attribute__((section(".d1ram"), aligned(4)));
 static FIL test_file __attribute__((section(".d1ram"), aligned(4)));
+
+/* Карта занятых имён LOG_%04u.BIN: по одному биту на индекс 1..9999 ->
+   10000 бит = 1250 байт .bss (D1 SRAM). Заполняется ОДНИМ проходом каталога
+   внутри open_next_log_file() (Docs/04 §1.1) и в DMA не участвует, поэтому
+   остаётся обычным static в .bss (в .d1ram кладывать нечего).
+   Счётчик записанных блоков потребителя (RUN_LOG_BLOCKS_STEP / g_blocks_written)
+   появляется вместе с циклом потребителя — этот этап его сознательно НЕ
+   объявляет, чтобы не оставлять мёртвую переменную в сборке. */
+static uint8_t g_log_name_used[(LOG_NAME_MAX_INDEX + 1u + 7u) / 8u];
 
 /* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
@@ -219,7 +279,9 @@ static void system_clock_84mhz_hse(void)
                     RCC_CLOCKTYPE_PCLK2;
     clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
     clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
-    clk.APB1CLKDivider = RCC_HCLK_DIV2; /* 42 МГц: TIM2 гасится до 1 МГц */
+    clk.APB1CLKDivider = RCC_HCLK_DIV2; /* APB1 = 42 МГц, но вход таймеров APB1
+                                           удвоен: TIM2 считается от 84 МГц
+                                           (Docs/01 §3, находка B12) */
     clk.APB2CLKDivider = RCC_HCLK_DIV1; /* 84 МГц: SPI1 = 84 / 16 = 5.25 МГц */
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) {
         fault_blink_code1();
@@ -269,6 +331,148 @@ static void fill_test_block(void)
 }
 
 /**
+ * IDLE-сердцебиение: PB2 коротко мигает раз в 2.5 с (Docs/05 §1), кормёжка
+ * IWDG безусловна (Docs/05 §2.3: в IDLE watchdog кормится всегда).
+ * Применяется только путём «свободных имён LOG_%04u.BIN нет»: сессия не
+ * начинается, отдельного кода LED для этого случая нет (Docs/06 §3.2).
+ */
+static void idle_heartbeat_forever(void)
+{
+    while (1) {
+        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
+        HAL_Delay(IDLE_HEARTBEAT_ON_MS);
+        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
+        HAL_Delay(IDLE_HEARTBEAT_OFF_MS);
+        bsp_iwdg_feed();
+    }
+}
+
+/**
+ * Относится ли короткое имя из каталога к схеме LOG_%04u.BIN (Docs/04 §1.1)
+ * и какой номер оно занимает. _USE_LFN = 0, поэтому FILINFO.fname — всегда
+ * 8.3-форма в верхнем регистре. Имена вида "LOG_000~1.BIN" (хвост для имени,
+ * не влезшего в 8.3) в счёт не идут: мы создаём строго "LOG_%04u.BIN", и
+ * занятость проверяется по той же форме.
+ * true — имя занято, *index_out = 1..9999.
+ */
+static bool log_name_is_taken(const char *fname, uint16_t *index_out)
+{
+    uint16_t value = 0u;
+    uint16_t i;
+
+    if (fname[0] != 'L' || fname[1] != 'O' || fname[2] != 'G' || fname[3] != '_') {
+        return false;
+    }
+
+    for (i = 0u; i < LOG_NAME_DIGITS; i++) {
+        char c = fname[LOG_NAME_PREFIX_LEN + i];
+
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = (uint16_t)(value * 10u + (uint16_t)(c - '0'));
+    }
+
+    if (fname[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS] != '.') {
+        return false;
+    }
+    if (fname[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 1u] != 'B' ||
+        fname[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 2u] != 'I' ||
+        fname[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 3u] != 'N' ||
+        fname[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 4u] != 0) {
+        return false;
+    }
+
+    if (value < LOG_NAME_MIN_INDEX || value > LOG_NAME_MAX_INDEX) {
+        return false;
+    }
+
+    *index_out = value;
+
+    return true;
+}
+
+/**
+ * Открыть файл следующей сессии (Docs/04 §1.1, решение владельца).
+ *
+ * Первое свободное имя находится ОДНИМ проходом корневого каталога
+ * (f_opendir + f_readdir): из занятых LOG_%04u.BIN выбирается минимальный
+ * свободный номер, имя собирается вручную (f_open без LFN, _USE_LFN = 0) и
+ * открывается FA_CREATE_NEW | FA_WRITE.
+ *   - перебор 9999 вызовов f_stat запрещён Docs/04 §1.1 (каждый f_stat заново
+ *     сканирует корень: ~625 секторных disk_read на поиск, минуты в BOOT);
+ *   - FA_CREATE_ALWAYS запрещён (truncate существующего лога, ff.c:3363);
+ *   - f_lseek к концу файла здесь НЕ нужен: файл новый. Он понадобится только
+ *     в переоткрытии после L1 (Docs/03 §2.6 шаг 4: FA_OPEN_EXISTING | FA_WRITE
+ *     + f_lseek(&fil, fil.obj.objsize)) — это часть лестницы потребителя.
+ * Возврат: FR_OK — файл создан, name_out заполнен; FR_NO_FILE — свободных
+ * имён нет (все LOG_0001..LOG_9999 заняты) -> NO_NAME, сессия не начинается;
+ * иной код — сбой FatFs/каталога (Docs/06 §3 код 2 на этапе BOOT).
+ */
+static FRESULT open_next_log_file(FIL *fil, char *name_out)
+{
+    DIR dir;
+    FILINFO fno;
+    FRESULT fr;
+    uint16_t index;
+    uint16_t free_index = 0u; /* 0 — не найден; рабочие индексы 1..9999 */
+
+    for (index = 0u; index < (uint16_t)sizeof(g_log_name_used); index++) {
+        g_log_name_used[index] = 0u;
+    }
+
+    fr = f_opendir(&dir, "");
+    if (fr != FR_OK) {
+        return fr;
+    }
+
+    for (;;) {
+        bsp_iwdg_feed(); /* проход каталога — ожидание карты (Docs/05 §2.3) */
+
+        fr = f_readdir(&dir, &fno);
+        if (fr != FR_OK) {
+            (void)f_closedir(&dir);
+            return fr;
+        }
+        if (fno.fname[0] == 0) {
+            break; /* конец каталога */
+        }
+        if (log_name_is_taken(fno.fname, &index)) {
+            g_log_name_used[index >> 3] |= (uint8_t)(1u << (index & 7u));
+        }
+    }
+
+    (void)f_closedir(&dir);
+
+    for (index = LOG_NAME_MIN_INDEX; index <= LOG_NAME_MAX_INDEX; index++) {
+        if ((g_log_name_used[index >> 3] & (uint8_t)(1u << (index & 7u))) == 0u) {
+            free_index = index;
+            break;
+        }
+    }
+
+    if (free_index == 0u) {
+        return FR_NO_FILE;
+    }
+
+    name_out[0] = 'L';
+    name_out[1] = 'O';
+    name_out[2] = 'G';
+    name_out[3] = '_';
+    for (index = LOG_NAME_DIGITS; index > 0u; index--) {
+        name_out[LOG_NAME_PREFIX_LEN + index - 1u] = (char)('0' + (free_index % 10u));
+        free_index = (uint16_t)(free_index / 10u);
+    }
+    name_out[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS] = '.';
+    name_out[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 1u] = 'B';
+    name_out[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 2u] = 'I';
+    name_out[LOG_NAME_PREFIX_LEN + LOG_NAME_DIGITS + 3u] = 'N';
+    name_out[LOG_NAME_BUFFER_SIZE - 1u] = '\0';
+
+    return f_open(fil, name_out, FA_CREATE_NEW | FA_WRITE);
+}
+
+/**
  * TIM2 — страховочный опрос датчика: update-флаг каждые 10 мс (Docs/01 §3,
  * Docs/02 §4 "Страховка по таймеру"). Если фронт FWM на PB5 потерян, главный
  * цикл всё равно раз в 10 мс попробует вычитку (g_tim2_poll_flag).
@@ -301,6 +505,7 @@ int main(void)
     uint8_t chip_id;
     FRESULT fr;
     UINT bw;
+    char log_name[LOG_NAME_BUFFER_SIZE];
 
     /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем ТОЛЬКО
        при ИЗМЕНЕНИИ счётчика (стоп флуда [RUN]) и с конкретным кодом сбоя
@@ -364,14 +569,15 @@ int main(void)
         fault_blink_code1();
     }
 
-    /* IWDG запускается непосредственно перед самой долгой и рискованной фазой
+     /* IWDG запускается непосредственно перед самой долгой и рискованной фазой
        BOOT — инициализацией карты (лесенка CMD0..CMD7 с таймаутами, Docs/03 §2):
        с этой строки любой зависший этап заканчивается аппаратным сбросом за
-       ~2 с (Docs/05 §2, аудит M1 W-10). Сбой init не молчит ([BOOT] WARN +
+       8.0 с номинально, за наихудшие 5.12 с при быстром LSI (Docs/05 §2.3,
+       аудит M1 W-10, этап D1.1). Сбой init не молчит ([BOOT] WARN +
        счётчик) и не фатален: самодиагностика Docs/06 §2 покрывает датчик/
        карту/питание, но не watchdog. После bsp_iwdg_init() feed() обязателен
-       на каждой длинной фазе: ни один штатный этап не должен превышать
-       таймаут. */
+       на каждой длинной фазе и внутри каждого цикла ожидания карты
+       (diskio.c/wait_card_transfer, bsp_sdio_wait_transfer — Docs/03 §2.4). */
     bsp_iwdg_init();
     if (!bsp_iwdg_ready()) {
         bsp_uart_printf("[BOOT] WARN: IWDG init failed\r\n");
@@ -465,6 +671,38 @@ int main(void)
         HAL_Delay(OK_FLASH_MS);
     }
 
+    /* --- D1.3: открыть файл сессии (Docs/04 §1.1). Имя подбирает
+       open_next_log_file(): ОДИН проход корневого каталога (f_opendir +
+       f_readdir), минимальный свободный LOG_%04u.BIN, открытие
+       FA_CREATE_NEW | FA_WRITE. FA_CREATE_ALWAYS для файла сессии запрещён
+       (truncate прошлой сессии, lib/FatFs/ff.c:3363); FA_OPEN_ALWAYS здесь
+       тоже не используется: каждая сессия = НОВЫЙ файл (Docs/04 §1.1),
+       а f_lseek к objsize нужен только в переоткрытии после L1
+       (Docs/03 §2.6 шаг 4) — это часть лестницы потребителя.
+       Свободных имён нет (LOG_9999.BIN занят) — сессия не начинается, прибор
+       остаётся в IDLE-сердцебиении, в UART строка NO_NAME, отдельного LED-кода
+       нет (Docs/04 §1.1, Docs/06 §3.2). ---
+       Заголовок файла VLOG (первые 4096 Б + f_sync сразу после f_open,
+       Docs/04 §1.2, Docs/05 §2.2) на этом этапе СОЗНАТЕЛЬНО НЕ пишется:
+       контейнер (magic/lsb_per_g/hdr_crc32, block_seq, CRC32 полезной нагрузки)
+       и цикл потребителя подключаются следующим шагом. Здесь кольцо только
+       наполняется. --- */
+    bsp_uart_printf("[BOOT] Searching free LOG name ...\r\n");
+    bsp_iwdg_feed();
+    fr = open_next_log_file(&test_file, log_name);
+    if (fr == FR_NO_FILE) {
+        bsp_uart_printf("[BOOT] NO_NAME\r\n");
+        idle_heartbeat_forever();
+    }
+    if (fr != FR_OK) {
+        bsp_uart_printf("[BOOT] ERR: open LOG failed (%u)\r\n", (unsigned int)fr);
+        /* Каталог/карта не пустили открытие файла сессии — та же обработка,
+           что у f_open на тесте: код 2 (Docs/06 §2 п.2, §3) */
+        fault_blink_code2();
+    }
+
+    bsp_uart_printf("[BOOT] LOG file: %s\r\n", log_name);
+
     /* --- цикл захвата датчика (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
        INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(): Quiesce ->
        FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX. Разбор
@@ -475,10 +713,13 @@ int main(void)
     while (1) {
         bool need_capture;
 
-        /* Кормление watchdog на каждой итерации рабочего цикла (Docs/05 §2,
+        /* Кормление watchdog на каждой итерации рабочего цикла (Docs/05 §2.3,
            аудит M1 W-10): итерация конечна (вычитка ≤252 Б, разбор ≤36 фреймов,
-           WARN-лог ~11 мс), значит живой цикл всегда успевает в таймаут ~2 с,
-           а зависание — сброс. */
+           WARN-лог ~11 мс), значит живой цикл всегда успевает в таймаут
+           8.0 с (наихудшие 5.12 с при быстром LSI), а зависание — сброс.
+           Правило «только при реальном прогрессе» (сдвиг tail кольца) действует
+           в RECORDING и подключается вместе с циклом потребителя; здесь цикла
+           потребителя ещё нет. */
         bsp_iwdg_feed();
 
         /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).

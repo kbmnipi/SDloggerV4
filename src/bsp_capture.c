@@ -92,7 +92,9 @@ static volatile uint16_t g_capture_last_fifo_len;
    2  — HAL_DMA_Start_IT отказал (RX- или TX-поток: HAL_BUSY/HAL_ERROR)
    3  — аппаратная ошибка DMA-потока (TEIF/FEIF/DMEIF потока 0,
         DMA2_Stream0_IRQHandler -> bsp_capture_error_raise(), stm32f4xx_it.c)
-   4  — ring_push_sample: кольцо приёмных сэмплов переполнено
+   4  — ring_push_sample: авария состояния кольца (счётчик сэмплов вышел за
+      680). Переполнение кольца сюда НЕ попадает: оно возвращает true и
+      растёт ring_overflow_count() (Docs/05 §2.2, находка B5)
    5  — bsp_capture_start_dma(dest_buf == NULL)
    6  — Quiesce: бит EN потока не сбросился за CAPTURE_DISABLE_GUARD
    7  — drv_bmi160_get_fifo_length вернул 0xFFFF (SPI1-чтение 0x22..0x23
@@ -461,6 +463,9 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
             y = (int16_t)((uint16_t)buf[i + 3u] | ((uint16_t)buf[i + 4u] << 8));
             z = (int16_t)((uint16_t)buf[i + 5u] | ((uint16_t)buf[i + 6u] << 8));
 
+            /* false — только настоящая авария состояния кольца. Переполнение
+               кольца ring_push_sample() возвращает true и растёт
+               overflow_count (Docs/05 §2.2), т.е. датчик не останавливается */
             if (!ring_push_sample(x, y, z)) {
                 capture_fail(CAPTURE_ERR_RING_FULL);
                 return;

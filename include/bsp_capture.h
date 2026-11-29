@@ -143,7 +143,8 @@ uint32_t bsp_capture_error_count(void);
  *   1  — HAL_SPI_Transmit (командный байт 0xA4) не прошёл
  *   2  — HAL_DMA_Start_IT (RX или TX поток) отказал
  *   3  — аппаратная ошибка DMA-потока (stm32f4xx_it.c)
- *   4  — ring_push_sample: кольцо переполнено
+ *   4  — ring_push_sample: авария состояния кольца (НЕ переполнение:
+ *        переполнение возвращает true + ring_overflow_count(), Docs/05 §2.2)
  *   5  — dest_buf == NULL
  *   6  — Quiesce: EN потока не сбросился
  *   7  — FIFO_LENGTH прочитан сбоем SPI (0xFFFF)

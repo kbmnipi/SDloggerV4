@@ -88,3 +88,30 @@ uint32_t ring_overflow_count(void)
 {
     return g_ring.overflow_count;
 }
+
+/* --- consumer-API кольца (Docs/05 §2.2, находка B5, этап D1.3) ---
+   published-блоки занимают слоты [tail .. head) по модулю 16; head — слот,
+   куда производитель пишет сейчас, он никогда не бывает готов к чтению.
+   tail двигает ТОЛЬКО потребитель, head — ТОЛЬКО производитель: пересечения
+   индексов нет. */
+
+bool ring_block_ready(void)
+{
+    /* Целый опубликованный блок есть, пока head ушёл вперёд от tail */
+    return g_ring.head != g_ring.tail;
+}
+
+uint8_t *ring_tail_ptr(void)
+{
+    /* Слот потребителя: ring_buf[tail], начало блока (заголовок 0..15 +
+       полезная нагрузка 16..4095). .d1ram + aligned(4) — годится для SDIO-DMA */
+    return ring_buf[g_ring.tail];
+}
+
+void ring_advance_tail(void)
+{
+    /* Вызывается главным циклом строго после подтверждения записи картой
+       (f_write FR_OK и bw == 4096): до этого слот обязан оставаться READY,
+       иначе потерянный блок будет перезаписан производителем молча */
+    g_ring.tail = (uint16_t)((g_ring.tail + 1u) & RING_BLOCK_MASK);
+}

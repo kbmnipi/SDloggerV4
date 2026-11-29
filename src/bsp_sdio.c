@@ -24,6 +24,7 @@
 #include "bsp_sdio.h"
 
 #include "bsp_uart.h"
+#include "bsp_iwdg.h"
 
 /* PC8..PC11 = D0..D3, PC12 = CK, PD2 = CMD, всё AF12 (Docs/01 §2) */
 #define SDIO_GPIO_PORT GPIOC
@@ -546,6 +547,13 @@ bool bsp_sdio_wait_transfer(uint32_t timeout_ms)
             (void)bsp_sdio_abort_recover();
             return false;
         }
+
+        /* Кормление watchdog внутри ожидания DMA-переноса обязательно по
+           Docs/03 §2.4 и Docs/05 §2.3. Стоит после проверки таймаута, чтобы
+           накормленным оставался только бюджет этого ожидания: таймаут ожидания
+           карты не имеет права превращаться в сброс прошивки, но и не имеет
+           права бесконечно откладывать обнаружение зависания */
+        bsp_iwdg_feed();
     }
 
     if (g_sdio_xfer_error) {

@@ -41,12 +41,16 @@
 /**
   * @brief This is the list of modules to be used in the HAL driver 
   *
-  * Включены ТОЛЬКО модули проекта (аудит M1, V8; W-10): GPIO, DMA, SPI, SD,
-  * UART, RCC, PWR, CORTEX, FLASH, IWDG. Остальные выключены — PlatformIO компилирует весь
-  * каталог Drivers/.../Src, и раньше в сборку попадали ETH, MMC, USB (PCD/HCD),
-  * I2C/SMBUS, LTDC, CRYP и прочее: время сборки и поверхность случайных
-  * ссылок вместо девяти нужных драйверов. --gc-sections вычищал их из образа,
-  * но не из компиляции.
+  * Включены ТОЛЬКО модули проекта (Docs/01 §4.2; аудит M1, V8; W-10):
+  * базовый HAL_MODULE_ENABLED плюс десять драйверов (CORTEX, DMA, GPIO,
+  * FLASH, IWDG, PWR, RCC, SD, SPI, UART). Сознательно выключены, в том числе:
+  * HAL_TIM_MODULE_ENABLED (TIM2 настраивается регистрами напрямую,
+  * src/main.c) и HAL_ADC_MODULE_ENABLED (включается только на M2 ради VREFINT,
+  * Docs/06 §2.1); HAL_RTC_* выключен — RTC вне объёма (Docs/04 §1.1).
+  * PlatformIO компилирует весь каталог Drivers/.../Src, и раньше в сборку
+  * попадали ETH, MMC, USB (PCD/HCD), I2C/SMBUS, LTDC, CRYP и прочее: время
+  * сборки и поверхность случайных ссылок вместо десяти нужных драйверов.
+  * --gc-sections вычищал их из образа, но не из компиляции.
   */
 #define HAL_MODULE_ENABLED  
 /* #define HAL_ADC_MODULE_ENABLED */
