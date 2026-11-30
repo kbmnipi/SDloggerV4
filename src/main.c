@@ -1324,7 +1324,9 @@ static bool recover_session(void)
         return false;
     }
 
-    bsp_uart_printf("[L1] OK: resuming at byte %lu\r\n", (unsigned long)session_file.obj.objsize);
+    /* uart_fmt() понимает только %s/%c/%d/%u/%x/%X (src/bsp_uart.c): %lu
+       печатался дословно и не съедал аргумент */
+    bsp_uart_printf("[L1] OK: resuming at byte %u\r\n", (unsigned int)session_file.obj.objsize);
 
     return true;
 }
@@ -1693,8 +1695,10 @@ static void handle_capture_reset(void)
         bsp_iwdg_feed();
     }
 
-    bsp_uart_printf("[CAP] WARN: SPI/DMA reset (CMD=0xB0), err=%lu\r\n",
-                    (unsigned long)bsp_capture_error_count());
+    /* %lu здесь печатался дословно: uart_fmt() поддерживает только
+       %s/%c/%d/%u/%x/%X (src/bsp_uart.c) */
+    bsp_uart_printf("[CAP] WARN: SPI/DMA reset (CMD=0xB0), err=%u\r\n",
+                    (unsigned int)bsp_capture_error_count());
 }
 
 int main(void)
@@ -1843,10 +1847,12 @@ int main(void)
     }
 
     /* Успех BOOT — только строка в UART1 (Docs/06 §1.1, §4): вспышек «карта
-       смонтирована» больше нет */
-    bsp_uart_printf("[BOOT] SD PA8=1, SDIO init + f_mount OK, csize=%u sectors (%lu B/cluster)\r\n",
+       смонтирована» больше нет. Размер кластера в байтах печатается %u, а не
+       %lu: uart_fmt() (src/bsp_uart.c) модификаторы длины не поддерживает и
+       раньше выдавал дословное «%lu B/cluster» (bench-тест M2) */
+    bsp_uart_printf("[BOOT] SD PA8=1, SDIO init + f_mount OK, csize=%u sectors (%u B/cluster)\r\n",
                     (unsigned int)fs.csize,
-                    (unsigned long)((uint32_t)fs.csize * 512u));
+                    (unsigned int)((uint32_t)fs.csize * 512u));
     boot_led_pulse(); /* шаг 7: том смонтирован, кластер годен */
 
     /* --- п.3 самодиагностики: питание (Docs/06 §2 п.3, §2.1, этап M2.2) ---

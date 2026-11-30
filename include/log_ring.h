@@ -75,10 +75,12 @@ extern "C" {
  *     SENSOR_OVR выставляется в ТЕКУЩИЙ набираемый слот, OVERFLOW — в слот,
  *     следующий за сброшенным, PARTIAL — seal'ом; consumer читает их через
  *     ring_pending_flags() и гасит только после подтверждения записи картой.
- *   slot_grid: снимок счётчика сетки ODR (g_grid) на момент публикации слота —
- *     это sample_index заголовка (Docs/04 §3, находка A19): сетка продвигается
- *     на 1 за принятый сэмпл ring_push_sample() и на учтённую потерю
- *     ring_report_sample_loss()/ring_note_dropped_block() (Docs/04 §3:
+ *   slot_grid: снимок сетки ODR для слота на момент публикации = sample_index
+ *     заголовка (Docs/04 §3, находка A19) — позиция ПЕРВОГО сэмпла блока, а не
+ *     последнего (исправление этапа M2, bench-тест LOG_0001.BIN): берётся из
+ *     block_start_grid. Сетка продвигается на 1 за принятый сэмпл
+ *     ring_push_sample() и на учтённую потерю ring_report_sample_loss()/
+ *     ring_note_dropped_block() (Docs/04 §3:
  *     lost = sample_index[k+1] - (sample_index[k] + sample_count[k]) >= 0).
  */
 typedef struct {
@@ -91,6 +93,13 @@ typedef struct {
     /* Сетка ODR: принятые сэмплы + учтённые потери (Docs/04 §3). monotonically
        increasing; обнуляется только ring_init() (старт сессии). */
     volatile uint32_t grid;
+    /* Номинальная позиция ПЕРВОГО сэмпла текущего набираемого блока (Docs/04 §3,
+       находка A19). Захватывается, когда в блок пишется первый сэмпл, и
+       публикуется в sample_index заголовка при публикации слота (M2 fix:
+       прежняя публикация g_ring.grid давала индекс ПОСЛЕДнего сэмпла блока,
+       то есть sample_index[k] = (k + 1) * 680 и отрицательный lost на
+       PARTIAL-блоке). */
+    volatile uint32_t block_start_grid;
     /* Биты заголовка и снимок сетки по слотам (индекс слота 0..15) */
     uint8_t slot_flags[RING_BLOCK_COUNT];
     uint32_t slot_grid[RING_BLOCK_COUNT];

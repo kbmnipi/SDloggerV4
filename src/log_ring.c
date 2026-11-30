@@ -6,7 +6,9 @@
  *
  * Порядок записи одного блока:
  *   байты 0..15    — заголовок: sample_index публикует кольцо (ring_publish_slot,
- *                    D1.2b), flags накапливает кольцо по слотам ( Docs/04 §3.1),
+ *                    D1.2b) — это позиция ПЕРВОГО сэмпла блока (block_start_grid,
+ *                    Docs/04 §3, находка A19; исправление этапа M2), flags
+ *                    накапливает кольцо по слотам (Docs/04 §3.1),
  *                    остальные поля заполняет consumer (stamp_block_header в
  *                    src/main.c) перед f_write
  *   байты 16..4095 — 680 сэмплов по 6 байт {x, y, z}, little-endian
@@ -50,6 +52,8 @@ void ring_init(void)
     g_ring.sealed_slot = RING_NO_SEALED_SLOT;
     g_ring.sealed_samples = 0u;
     g_ring.grid = 0u;
+    /* Блок 0 начинается с позиции 0 сетки ODR (Docs/04 §3, находка A19) */
+    g_ring.block_start_grid = 0u;
 
     /* Флаги и снимки сетки публикуются только из опубликованных слотов;
        после init head == tail == 0, но мусор на всякий случай гасится
@@ -70,10 +74,23 @@ void ring_init(void)
  * Остальные поля заголовка (block_seq, sample_count, flags, temp_i8,
  * crc32_payload) заполняет consumer (stamp_block_header в src/main.c);
  * seal дописывает sample_count/PARTIAL до вызова этой функции.
+ *
+ * Значение берётся из block_start_grid (снимок на первом сэмпле блока,
+ * см. ring_push_sample), а НЕ из g_ring.grid: grid на момент публикации уже
+ * содержит все 680 принятых сэмплов блока, то есть даёт позицию ПОСЛЕДнего
+ * сэмпла. Bench-тест M2 (LOG_0001.BIN, 361 блок): прежний снимок давал
+ * sample_index[k] = (k + 1) * 680 и PARTIAL-блок с sample_index меньше,
+ * чем prev_index + prev_count, то есть нарушение Docs/04 §3.2 п.4
+ * (отрицательный lost) и ложный «подозрительный блок» в tools/vlog2csv.py.
+ * Публикация недостижима для слота без принятого сэмпла (ветки: блок заполнен
+ * 680 сэмплами либо seal при used >= 1), поэтому снимок всегда взят.
  */
 static void ring_publish_slot(uint8_t slot)
 {
-    ring_put_u32(&ring_buf[slot][RING_HEADER_SAMPLE_INDEX_OFF], g_ring.grid);
+    uint32_t start_grid = g_ring.block_start_grid;
+
+    g_ring.slot_grid[slot] = start_grid;
+    ring_put_u32(&ring_buf[slot][RING_HEADER_SAMPLE_INDEX_OFF], start_grid);
 
     __DMB();
 
@@ -117,6 +134,18 @@ bool ring_push_sample(int16_t x, int16_t y, int16_t z)
     }
 
     dst = &ring_buf[g_ring.head][RING_HEADER_SIZE + (uint32_t)slot * RING_SAMPLE_SIZE];
+
+    /* Docs/04 §3 (находка A19): sample_index — номинальная позиция ПЕРВОГО
+       сэмпла блока, поэтому снимок сетки берётся ДО приёма этого сэмпла.
+       Ветка срабатывает и после сброшенного кольцом блока: grid к этому
+       моменту уже содержит и принятые в сброшенный слот сэмплы, и учтённую
+       потерю ring_note_dropped_block(), значит скачок дырки остаётся видимым
+       (lost >= 0) и для парсера §3.2 п.4, и для разбиения участков БПФ
+       (tools/vlog2csv.py, Docs/04 §4 п.3). */
+    if (slot == 0u) {
+        g_ring.block_start_grid = g_ring.grid;
+    }
+
     ring_put_i16(dst, x);
     ring_put_i16(dst + 2u, y);
     ring_put_i16(dst + 4u, z);
