@@ -3,14 +3,31 @@
 """
 vlog2csv.py — разбор бинарного лога VLOG v1 (LOG_XXXX.BIN) и БПФ на ПК.
 
-Этап M2.3. Норматив: Docs/04_data_format.md
-  §2   — заголовок файла (смещения 0x00..0x3C);
+Этап M2.3 + этап ODR/HPF/SPK. Норматив: Docs/04_data_format.md
+  §2   — заголовок файла (смещения 0x00..0x3C). Бывший reserved2 (0x20..0x23, 0x24)
+         занят новыми полями, version остаётся 1, header_size остаётся 4096:
+         0x20 u32 measured_odr_mhz — измеренный на приборе ODR в МИЛИгерцах
+         (1616000 = 1616.000 Гц; замер TIM2 на BOOT, кристалл 1 МГц). 0 = «не
+         измерен» — именно так выглядят все файлы до этого этапа, поэтому нули
+         полностью обратно совместимы (предупреждений нет).
+         0x24 u8 reset_cause_last — bitmask флагов сброса RCC->CSR: 0x01 IWDG,
+         0x02 WWDG, 0x04 SFTR, 0x08 PIN, 0x10 POR, 0x20 BOR; 0 = нет данных.
+         Оба поля внутри покрытия hdr_crc32 (0x00..0x3B).
   §3   — заголовок блока (16 Б) и нагрузка (4080 Б = 680 x {i16 x,y,z});
   §3.1 — производители битов flags;
   §3.2 — пять правил валидации заголовка блока;
   §4   — правила чтения на ПК: откат по битому заголовку файла, resync после
          битого блока (стоп только после 2 подряд неуспешных resync), единственная
          формула a_g = raw / lsb_per_g, БПФ непрерывных участков окном Ханна.
+  §4 п.3 — «убрать постоянную или применить ФВЧ 0.5 Гц»: реализован ФВЧ --hp-hz
+         (по умолчанию 1.0 Гц) обнулением бинов БПФ (нулевая фаза); плюс контроль
+         насыщения int16 (clipping) и SPI slew/спику (WARN-9 прежнего SDloggerV3_1).
+
+Частотная и временная оси строятся по ЭФФЕКТИВНОЙ частоте дискретизации: если
+measured_odr_mhz правдоподобен, берётся он, иначе номинальный sample_rate_hz
+(--nominal-odr принудительно возвращает номинал). sample_index — счётчик
+НОМИНАЛЬНОЙ сетки ODR (Docs/04 §3, находка A19) и НЕ масштабируется:
+time = index / эффективная частота — это и есть исправленное время.
 
 CSV-экспорт и диагностика работают на стандартной библиотеке. БПФ требует numpy;
 без numpy разбор и CSV всё равно выполняются (Docs/04 §4 п.3 опционален).
@@ -25,6 +42,11 @@ CSV-экспорт и диагностика работают на станда�
   python tools/vlog2csv.py LOG_0001.BIN --plot
   python tools/vlog2csv.py LOG_0001.BIN --plot-out vib.png --fmin 10 --fmax 400
   python tools/vlog2csv.py LOG_0001.BIN --plot-out vib.png --t-start 12 --t-end 16.5
+  python tools/vlog2csv.py LOG_0001.BIN --nominal-odr        # игнорировать measured_odr_mhz
+  python tools/vlog2csv.py LOG_0001.BIN --hp-hz 0.5          # ФВЧ 0.5 Гц (умолч. 1.0, 0 = выкл)
+  python tools/vlog2csv.py LOG_0001.BIN --hp-hz 0            # без ФВЧ: виден медленный дрейф
+  python tools/vlog2csv.py LOG_0001.BIN --spike-lsb 4096     # порог SPI slew (умолч. 8192 LSB, 0 = выкл)
+  python tools/vlog2csv.py LOG_0001.BIN --spike-drop         # вынести спику из БПФ (CSV полный)
   python tools/vlog2csv.py --self-test
 """
 
@@ -59,6 +81,27 @@ HDR_CRC_OFF = 0x3C             # Docs/04 §2: CRC от байт 0x00..0x3B
 DEFAULT_LSB_PER_G = 2048       # ±16 g (Docs/04 §2, профиль Docs/02 §3)
 DEFAULT_SAMPLE_RATE_HZ = 1600  # Docs/04 §4 п.1
 
+# --- новые поля заголовка файла (Docs/04 §2, бывший reserved2) ---
+MEASURED_ODR_OFF = 0x20        # u32 мГц: измеренный ODR (1600000 = 1600.000 Гц)
+RESET_CAUSE_OFF = 0x24         # u8: bitmask флагов сброса RCC->CSR
+# Правдоподобность измеренного ODR: профиль прибора 800..1600 Гц (Docs/04 §2),
+# внутренний RC-генератор BMI160 уходит на 1..2 % (Docs/02 §3). Значение вне
+# 500..4000 Гц трактуем как неотзывчивое измерение -> номинальный sample_rate_hz.
+ODR_PLAUSIBLE_MIN_MHZ = 500000
+ODR_PLAUSIBLE_MAX_MHZ = 4000000
+# Биты reset_cause_last = RCC->CSR (R140/R141..R145 в REFERENCE RM0090)
+RESET_CAUSE_NAMES = ((0x01, "IWDG"), (0x02, "WWDG"), (0x04, "SFTR"),
+                     (0x08, "PIN"), (0x10, "POR"), (0x20, "BOR"))
+
+# --- ФВЧ в БПФ (Docs/04 §4 п.3: «убрать постоянную или применить ФВЧ 0.5 Гц») ---
+DEFAULT_HP_HZ = 1.0   # медленный дрейф/наклон руки < 1 Гц не должен маскировать пики
+
+# --- насыщение int16 и SPI slew (Docs/04 §4, WARN-9 прежнего SDloggerV3_1) ---
+CLIP_POS_RAW = 32767      # верхний рельс int16 (raw == 32767)
+CLIP_NEG_RAW = -32768     # нижний рельс int16 (raw == -32768), тоже клиппинг
+DEFAULT_SPIKE_LSB = 8192  # 4 g при 2048 LSB/g: скачок больше — правдоподобная SPI-спикула
+SPIKE_PRINT_MAX = 10      # сколько помеченных переходов печатать поимённо
+
 # --- биты flags (Docs/04 §3.1) ---
 FLAG_OVERFLOW = 0x01    # бит 0: кольцо сбросило блок
 FLAG_SENSOR_OVR = 0x02  # бит 1: переполнение FIFO датчика / skip-кадр 0x40
@@ -91,14 +134,16 @@ PLOT_DPI = 140
 #   0x00 char[4] magic | 0x04 u16 version   | 0x06 u16 header_size | 0x08 u32 sample_rate_hz
 #   0x0C u16 fs_g      | 0x0E u16 lsb_per_g | 0x10 u8 acc_conf     | 0x11 u8 acc_range
 #   0x12 u8 fifo_cfg0  | 0x13 u8 fifo_cfg1  | 0x14 u32 block_size  | 0x18 u32 samples_per_block
-#   0x1C u8 sensor_id  | 0x1D u8[3] reserved| 0x20 u8[28] reserved2| 0x3C u32 hdr_crc32
-FILE_HEADER_FMT = "<4sHHIHH4BII B 3x 28x I"
+#   0x1C u8 sensor_id  | 0x1D u8[3] reserved| 0x20 u32 measured_odr_mhz | 0x24 u8 reset_cause_last
+#   0x25 u8[23] reserved2 (остаток)         | 0x3C u32 hdr_crc32
+FILE_HEADER_FMT = "<4sHHIHH4BII B 3x I B 23x I"
 FILE_HEADER_NAMES = ("magic", "version", "header_size", "sample_rate_hz", "fs_g",
                      "lsb_per_g", "acc_conf", "acc_range", "fifo_config_0",
                      "fifo_config_1", "block_size", "samples_per_block",
-                     "sensor_chip_id", "hdr_crc32")
+                     "sensor_chip_id", "measured_odr_mhz", "reset_cause_last",
+                     "hdr_crc32")
 FILE_HEADER_OFFS = (0x00, 0x04, 0x06, 0x08, 0x0C, 0x0E, 0x10, 0x11, 0x12,
-                    0x13, 0x14, 0x18, 0x1C, 0x3C)
+                    0x13, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x3C)
 
 # Заголовок блока, Docs/04 §3:
 #   0x00 u32 block_seq | 0x04 u32 sample_index | 0x08 u16 sample_count
@@ -166,12 +211,68 @@ class Block:
         self.samples = []         # [(x, y, z)] raw int16
 
 
+def measured_odr_plausible(mhz):
+    """Docs/04 §2 @0x20: правдоподобен ли измеренный ODR (единицы — мГц)."""
+    return ODR_PLAUSIBLE_MIN_MHZ <= mhz <= ODR_PLAUSIBLE_MAX_MHZ
+
+
+def measured_odr_text(mhz):
+    """Человекочитаемое текстовое описание measured_odr_mhz для диагностики."""
+    if mhz == 0:
+        return "not measured"
+    if not measured_odr_plausible(mhz):
+        return "out of range %d mHz" % mhz
+    return "%.3f Hz" % (mhz / 1000.0)
+
+
+def reset_cause_text(mask):
+    """Docs/04 §2 @0x24: bitmask флагов сброса RCC->CSR в человекочитаемый вид.
+    0 = «нет данных» (и это же значение во всех файлах до этого этапа)."""
+    if mask == 0:
+        return "0x00 (нет данных)"
+    names = [name for bit, name in RESET_CAUSE_NAMES if mask & bit]
+    unknown = mask & ~0x3F
+    if unknown:
+        names.append("0x%02X?" % unknown)      # молчать о неизвестных битах нельзя
+    if not names:
+        names.append("неизвестные биты")
+    return "0x%02X (%s)" % (mask, " ".join(names))
+
+
+def effective_rate_hz(header, force_nominal, warnings):
+    """Эффективная частота дискретизации для ВСЕХ частотных/временных осей.
+
+    Docs/04 §2 @0x20 (measured_odr_mhz): внутренний RC-генератор BMI160 уходит на
+    1..2 % (bench LOG_0001.BIN), поэтому БПФ/оси времени строятся по измеренной
+    частоте, а не по номиналу. sample_rate_hz (0x08) остаётся частотой сетки
+    sample_index (Docs/04 §3, находка A19): сам index не масштабируется,
+    time = index / эффективная частота = исправленное время.
+    Ноль в @0x20 (legacy-файл) -> номинал без предупреждений (обратная совместимость).
+    """
+    nominal = header["sample_rate_hz"]
+    mhz = header.get("measured_odr_mhz", 0)
+    plausible = measured_odr_plausible(mhz)
+    if plausible and not force_nominal:
+        eff = mhz / 1000.0
+        drift = (eff - float(nominal)) / float(nominal) * 100.0
+        warnings.append("[ODR] effective = %.3f Hz (measured; nominal %d Hz; %+.3f %%)"
+                        % (eff, nominal, drift))
+        return eff
+    if force_nominal and plausible:
+        warnings.append("[ODR] effective = %d Hz (nominal: --nominal-odr)" % nominal)
+    else:
+        warnings.append("[ODR] effective = %d Hz (nominal: measured ODR = %s)"
+                        % (nominal, measured_odr_text(mhz)))
+    return float(nominal)
+
+
 def parse_file_header(data, warnings):
     """Docs/04 §4 п.1. Битый/отсутствующий заголовок — НЕ отказ: предупреждение
     и работа с умолчаниями lsb_per_g = 2048, sample_rate_hz = 1600 от 0x1000."""
     info = {"lsb_per_g": DEFAULT_LSB_PER_G,
             "sample_rate_hz": DEFAULT_SAMPLE_RATE_HZ,
-            "fs_g": None, "header_ok": False}
+            "fs_g": None, "header_ok": False,
+            "measured_odr_mhz": 0, "reset_cause": 0}
     hdr = data[:FILE_HEADER_SIZE]
     if len(hdr) < 64:
         warnings.append("[HDR] WARN: заголовок файла короче 64 Б (%d) — формат "
@@ -181,7 +282,7 @@ def parse_file_header(data, warnings):
     fields = struct.unpack(FILE_HEADER_FMT, hdr[:64])
     (magic, version, header_size, sample_rate_hz, fs_g, lsb_per_g, acc_conf,
      acc_range, fifo_cfg0, fifo_cfg1, block_size, samples_per_block,
-     sensor_chip_id, hdr_crc) = fields
+     sensor_chip_id, measured_odr_mhz, reset_cause_last, hdr_crc) = fields
     crc_calc = zlib.crc32(hdr[:HDR_CRC_OFF]) & 0xFFFFFFFF
     problems = []
     if magic != MAGIC:
@@ -215,12 +316,24 @@ def parse_file_header(data, warnings):
     info["acc_conf"] = acc_conf
     info["acc_range"] = acc_range
     info["sensor_chip_id"] = sensor_chip_id
+    info["measured_odr_mhz"] = measured_odr_mhz
+    info["reset_cause"] = reset_cause_last
     info["hdr_crc32"] = hdr_crc
+    # нули в 0x20/0x24 — норма для legacy-файлов: НЕ проблема, предупреждения нет
+    if measured_odr_mhz != 0 and not measured_odr_plausible(measured_odr_mhz):
+        warnings.append("[HDR] WARN: measured_odr_mhz=%u вне правдоподобного диапазона "
+                        "%d..%d мГц (Docs/04 §2 @0x20) — в расчёте частот используется "
+                        "номинальный sample_rate_hz=%u"
+                        % (measured_odr_mhz, ODR_PLAUSIBLE_MIN_MHZ,
+                           ODR_PLAUSIBLE_MAX_MHZ, sample_rate_hz))
     warnings.append("[HDR] OK: VLOG v%u, rate=%u Hz, lsb_per_g=%u (%s g), "
-                    "fs_g=%u, chip_id=0x%02X, hdr_crc32=0x%08X"
+                    "fs_g=%u, chip_id=0x%02X, hdr_crc32=0x%08X, measured_odr=%s, "
+                    "reset_cause=%s"
                     % (version, sample_rate_hz, lsb_per_g,
                        {2: "±2", 4: "±4", 8: "±8", 16: "±16"}.get(fs_g, "?"),
-                       fs_g, sensor_chip_id, hdr_crc))
+                       fs_g, sensor_chip_id, hdr_crc,
+                       measured_odr_text(measured_odr_mhz),
+                       reset_cause_text(reset_cause_last)))
     return info
 
 
@@ -343,7 +456,13 @@ def check_partial_blocks(blocks, warnings):
 
 
 def write_csv(path, blocks, lsb_per_g, sample_rate_hz, warnings):
-    """Экспорт CSV. Единственная формула пересчёта (Docs/04 §4 п.2): a_g = raw / lsb_per_g."""
+    """Экспорт CSV. Единственная формула пересчёта (Docs/04 §4 п.2): a_g = raw / lsb_per_g.
+
+    sample_rate_hz здесь — ЭФФЕКТИВНАЯ частота (Docs/04 §2 @0x20, measured ODR):
+    sample_index остаётся счётчиком номинальной сетки ODR (Docs/04 §3) и НЕ
+    масштабируется, а time_s = index / эффективная частота = исправленное время.
+    CSV обязан содержать ВСЕ разобранные сэмплы, включая помеченные спикулой
+    (--spike-drop влияет только на БПФ)."""
     rows = 0
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -363,7 +482,122 @@ def write_csv(path, blocks, lsb_per_g, sample_rate_hz, warnings):
     return rows
 
 
-def print_summary(path, size, header, blocks, stats, warnings):
+def fft_sample_blocks(blocks):
+    """Блоки, данные которых годятся для статистики и БПФ: CRC сошлась и заголовок
+    не помечен подозрительным (Docs/04 §3.2 п.5)."""
+    return [b for b in blocks if b.crc_ok and not b.suspicious and b.samples]
+
+
+def analyse_clipping(blocks):
+    """Насыщение int16 (Docs/04 §4, WARN-9 прежнего SDloggerV3_1).
+
+    Считаем по всем разобранным, CRC-валидным, не подозрительным блокам. Сэмплом
+    клиппинга считается сырое значение == +32767 ИЛИ == -32768: ОБА рельса
+    считаются (нижний рельс — законное минимальное значение int16, при знаке
+    «−» датчик тоже упёрся в диапазон). Возвращает dict по осям:
+    {"x": {"pos","neg","total","duty_pct"}, ... , "samples": N}.
+    Только стандартная библиотека (без numpy)."""
+    clip = {"samples": 0}
+    for name in ("x", "y", "z"):
+        clip[name] = {"pos": 0, "neg": 0}
+    for b in fft_sample_blocks(blocks):
+        for (x, y, z) in b.samples:
+            clip["samples"] += 1
+            for name, v in (("x", x), ("y", y), ("z", z)):
+                if v == CLIP_POS_RAW:
+                    clip[name]["pos"] += 1
+                elif v == CLIP_NEG_RAW:
+                    clip[name]["neg"] += 1
+    total = float(clip["samples"])
+    for name in ("x", "y", "z"):
+        c = clip[name]
+        c["total"] = c["pos"] + c["neg"]
+        c["duty_pct"] = (c["total"] / total * 100.0) if total > 0.0 else 0.0
+    return clip
+
+
+def detect_spikes(blocks, spike_lsb):
+    """SPI slew / спикула (Docs/04 §4, WARN-9 прежнего SDloggerV3_1).
+
+    Правила (выбраны осознанно, молчаливых потерь нет — только отчёт):
+      * сравниваются ТОЛЬКО соседние сэмплы ВНУТРИ одного блока: межблочные
+        переходы не проверяются никогда, потому что дырка по sample_index
+        (lost > 0) и флаги OVERFLOW / SENSOR_OVR означают РЕАЛЬНЫЙ пропуск сэмплов
+        (Docs/04 §3, §3.1), а не электрическую пикулу;
+      * переход (j-1, j) помечается, если |raw[j] - raw[j-1]| > spike_lsb;
+      * переходы, в которых хотя бы один конец насыщен (== +32767 или == -32768),
+        НЕ помечаются: это уже клиппинг, он отдельно посчитан в analyse_clipping()
+        (иначе одно событие считалось бы дважды);
+      * помечается ВТОРОЙ сэмпл пары (j). Одинарный импульс внутри блока даёт ДВА
+        превышения (подъём и возврат) — это ожидаемое поведение детектора.
+    Обнаружение НИЧЕГО не удаляет: исключение из БПФ — только по --spike-drop.
+    Возвращает dict: counts по осям, total, worst, flagged (поимённо),
+    by_block {seq: {j}} для --spike-drop, compared."""
+    res = {"threshold_lsb": spike_lsb, "enabled": spike_lsb > 0,
+           "counts": {"x": 0, "y": 0, "z": 0}, "total": 0, "worst": None,
+           "flagged": [], "by_block": {}, "compared": 0}
+    if not res["enabled"]:
+        return res
+    for b in fft_sample_blocks(blocks):
+        if len(b.samples) < 2:
+            continue
+        prev = b.samples[0]
+        for j in range(1, len(b.samples)):
+            cur = b.samples[j]
+            res["compared"] += 1
+            for axis, i in (("x", 0), ("y", 1), ("z", 2)):
+                a, c = prev[i], cur[i]
+                if a == CLIP_POS_RAW or a == CLIP_NEG_RAW:
+                    continue      # насыщенный конец: это клиппинг, не спикула
+                if c == CLIP_POS_RAW or c == CLIP_NEG_RAW:
+                    continue
+                d = abs(c - a)
+                if d <= spike_lsb:
+                    continue
+                item = {"axis": axis, "seq": b.seq, "j": j, "index": b.index + j,
+                        "prev": a, "cur": c, "delta": d, "signed": c - a}
+                res["flagged"].append(item)
+                res["counts"][axis] += 1
+                res["total"] += 1
+                res["by_block"].setdefault(b.seq, set()).add(j)
+                if res["worst"] is None or d > res["worst"]["delta"]:
+                    res["worst"] = item
+            prev = cur
+    return res
+
+
+def print_spike_report(spikes, lsb_per_g):
+    """Печать поимённых помеченных переходов (Docs/04 §4, запрет молчаливых потерь):
+    не более SPIKE_PRINT_MAX, остальные — одной строкой-сводкой."""
+    if spikes is None or not spikes["enabled"]:
+        print("spike gate            : отключён (--spike-lsb 0)")
+        return
+    thr_g = spikes["threshold_lsb"] / float(lsb_per_g)
+    print("spike gate            : |delta raw| > %d LSB (=%.3f g) — сравнение только "
+          "внутри блока, межблочные дырки не считаются (Docs/04 §3/§3.1)"
+          % (spikes["threshold_lsb"], thr_g))
+    print("spikes flagged        : X %d, Y %d, Z %d (всего %d из %d пар, %d сэмплов "
+          "помечено)"
+          % (spikes["counts"]["x"], spikes["counts"]["y"], spikes["counts"]["z"],
+             spikes["total"], spikes["compared"], spikes["total"]))
+    if spikes["worst"] is not None:
+        w = spikes["worst"]
+        print("worst spike           : %s %+d LSB (=%+.3f g) @ sample_index %u "
+              "(block #%u j=%u: %d -> %d)"
+              % (w["axis"].upper(), w["signed"], w["signed"] / float(lsb_per_g),
+                 w["index"], w["seq"], w["j"], w["prev"], w["cur"]))
+    for item in spikes["flagged"][:SPIKE_PRINT_MAX]:
+        print("  spike %s: block #%u j=%u sample_index %u: %d -> %d (delta %d LSB "
+              "= %.3f g)" % (item["axis"].upper(), item["seq"], item["j"],
+                             item["index"], item["prev"], item["cur"], item["delta"],
+                             item["delta"] / float(lsb_per_g)))
+    if spikes["total"] > SPIKE_PRINT_MAX:
+        print("  ... ещё %d помеченных переходов (полный список = %d)"
+              % (spikes["total"] - SPIKE_PRINT_MAX, spikes["total"]))
+
+
+def print_summary(path, size, header, blocks, stats, warnings,
+                  eff_rate=None, clip=None, spikes=None):
     valid = [b for b in blocks if not b.suspicious]
     flag_counts = {name: 0 for _, name in FLAG_NAMES}
     for b in blocks:
@@ -378,6 +612,14 @@ def print_summary(path, size, header, blocks, stats, warnings):
                                         "нечитаем -> умолчание Docs/04 §4 п.1"))
     print("lsb_per_g / rate    : %d / %d Hz"
           % (header["lsb_per_g"], header["sample_rate_hz"]))
+    print("measured_odr_mhz    : %d -> %s (Docs/04 §2 @0x%02X)"
+          % (header.get("measured_odr_mhz", 0),
+             measured_odr_text(header.get("measured_odr_mhz", 0)), MEASURED_ODR_OFF))
+    print("reset_cause_last    : %s (Docs/04 §2 @0x%02X)"
+          % (reset_cause_text(header.get("reset_cause", 0)), RESET_CAUSE_OFF))
+    if eff_rate is not None:
+        print("effective rate      : %.3f Hz (оси частоты/времени БПФ и CSV)"
+              % float(eff_rate))
     print("blocks accepted     : %d (CRC ok + заголовок валиден)" % len(valid))
     print("blocks suspicious   : %d (Docs/04 §3.2 п.5, в БПФ не входят)" % stats["suspicious"])
     print("blocks CRC corrupt  : %d" % stats["corrupt"])
@@ -389,6 +631,15 @@ def print_summary(path, size, header, blocks, stats, warnings):
     print("flags               : OVERFLOW=%d SENSOR_OVR=%d PARTIAL=%d VDD_LOW=%d"
           % (flag_counts["OVERFLOW"], flag_counts["SENSOR_OVR"],
              flag_counts["PARTIAL"], flag_counts["VDD_LOW"]))
+    if clip is not None:
+        print("clipping            : (+32767/-32768 от %d разобранных сэмплов) "
+              "X %d/%d (%.4f %%), Y %d/%d (%.4f %%), Z %d/%d (%.4f %%)"
+              % (clip["samples"],
+                 clip["x"]["pos"], clip["x"]["neg"], clip["x"]["duty_pct"],
+                 clip["y"]["pos"], clip["y"]["neg"], clip["y"]["duty_pct"],
+                 clip["z"]["pos"], clip["z"]["neg"], clip["z"]["duty_pct"]))
+    if spikes is not None:
+        print_spike_report(spikes, header["lsb_per_g"])
     if temps:
         print("temp_i8             : min=%d max=%d C" % (min(temps), max(temps)))
     print("stop reason         : %s" % stats["stopped"])
@@ -399,7 +650,8 @@ def print_summary(path, size, header, blocks, stats, warnings):
 class Segment:
     """Непрерывный участок записи для БПФ (Docs/04 §4 п.3)."""
 
-    __slots__ = ("x", "y", "z", "idx", "gap_marks", "first_seq", "last_seq", "blocks")
+    __slots__ = ("x", "y", "z", "idx", "gap_marks", "first_seq", "last_seq",
+                 "blocks", "clip", "dropped")
 
     def __init__(self):
         self.x = []
@@ -410,11 +662,25 @@ class Segment:
         self.first_seq = None
         self.last_seq = None
         self.blocks = 0
+        self.clip = {"x": 0, "y": 0, "z": 0}   # насыщенные raw-сэмплы участка (Docs/04 §4)
+        self.dropped = 0       # сэмплы, исключённые из участка по --spike-drop
 
-    def add(self, block, lsb_per_g):
+    def add(self, block, lsb_per_g, drop=()):
         # Docs/04 §4 п.2: единственная формула a_g = raw / lsb_per_g
         inv = 1.0 / float(lsb_per_g)
         for j, (sx, sy, sz) in enumerate(block.samples):
+            if j in drop:
+                # --spike-drop: SPI-пикулу вычитаем ТОЛЬКО из БПФ; CSV (write_csv)
+                # содержит все разобранные сэмплы. Выпадает весь сэмпл (все три
+                # оси), чтобы ряды x/y/z оставались выровненными по сетке.
+                self.dropped += 1
+                continue
+            if sx == CLIP_POS_RAW or sx == CLIP_NEG_RAW:
+                self.clip["x"] += 1
+            if sy == CLIP_POS_RAW or sy == CLIP_NEG_RAW:
+                self.clip["y"] += 1
+            if sz == CLIP_POS_RAW or sz == CLIP_NEG_RAW:
+                self.clip["z"] += 1
             self.x.append(sx * inv)
             self.y.append(sy * inv)
             self.z.append(sz * inv)
@@ -427,10 +693,13 @@ class Segment:
         self.blocks += 1
 
 
-def build_segments(blocks, lsb_per_g, warnings):
+def build_segments(blocks, lsb_per_g, warnings, spike_by_block=None):
     """Docs/04 §4 п.3: новый участок там, где lost > 0, где стоят OVERFLOW /
     SENSOR_OVR, и после любого отброшенного/подозрительного блока. Через дырку
-    сшивать запрещено; участок не начинается на PARTIAL-блоке."""
+    сшивать запрещено; участок не начинается на PARTIAL-блоке.
+
+    spike_by_block ({seq: {j}} из detect_spikes()) используется только при
+    --spike-drop: помеченные SPI-пикулой сэмплы не попадают в БПФ."""
     segments = []
     cur = None
     for b in blocks:
@@ -447,17 +716,37 @@ def build_segments(blocks, lsb_per_g, warnings):
                 continue
             cur = Segment()
             segments.append(cur)
-        cur.add(b, lsb_per_g)
+        cur.add(b, lsb_per_g,
+                spike_by_block.get(b.seq, ()) if spike_by_block else ())
     return segments
 
 
-def find_peak_bin(mag):
+def hp_first_bin(hp_hz, fft_len, sample_rate_hz):
+    """Номер ПЕРВОГО бина, который НЕ маскируется ФВЧ (f >= hp_hz), и частота
+    последнего замаскированного бина (Docs/04 §4 п.3: «убрать постоянную или
+    применить ФВЧ 0.5 Гц» — здесь ФВЧ реализован обнулением бинов БПФ, т.е.
+    нулевой фазы; IIR-фильтров нет).
+
+    Бин k имеет частоту k * sample_rate_hz / fft_len, поэтому маскируются все
+    k < hp_hz * fft_len / sample_rate_hz."""
+    max_bin = fft_len // 2
+    if hp_hz <= 0.0:
+        return 1, 0.0                       # ФВЧ выключен: маскируется только бин 0 (DC)
+    first = int(math.ceil(hp_hz * float(fft_len) / float(sample_rate_hz)))
+    first = max(1, min(first, max_bin))
+    return first, (first - 1) * float(sample_rate_hz) / float(fft_len)
+
+
+def find_peak_bin(mag, first_bin=1):
     """Номер бина вершины одностороннего спектра и смещение вершины внутри бина
-    (квадратичная интерполяция лог-амплитуды). Бин 0 не рассматривается:
-    постоянная уже убрана (Docs/04 §4 п.3)."""
-    if len(mag) < 3:
+    (квадратичная интерполяция лог-амплитуды). Бины ниже first_bin не
+    рассматриваются: постоянная уже убрана, а ниже ФВЧ --hp-hz вершина быть не
+    может (Docs/04 §4 п.3)."""
+    if first_bin < 1:
+        first_bin = 1
+    if len(mag) <= first_bin:
         return 0, 0.0
-    k = int(np.argmax(mag[1:])) + 1
+    k = int(np.argmax(mag[first_bin:])) + first_bin
     base = float(mag[k])
     if base <= 0.0 or k >= len(mag) - 1:
         return k, 0.0
@@ -473,12 +762,14 @@ def find_peak_bin(mag):
 MAX_TONE_WINDOWS = 16  # стоимость уточнения тона: не больше окон на участок
 
 
-def estimate_tone(window_data, hann, norm, fft_len, freq_bins):
+def estimate_tone(window_data, hann, norm, fft_len, freq_bins, min_bin=0.0):
     """Амплитуда тона прямым ДПХ (off-bin) на окне Ханна с тем же масштабом
     2/sum(hann). Пик спектра между бинами занижается (scalloping loss окна
     Ханна), поэтому частота уточняется локальным поиском вокруг найденного
     бина, а амплитуда снимается на уточнённой частоте. window_data — окна после
-    вычитания постоянной (Docs/04 §4 п.3). Возвращает (bins, amplitude)."""
+    вычитания постоянной (Docs/04 §4 п.3). min_bin — нижняя граница поиска в
+   бинах (ФВЧ --hp-hz): возвращённая частота не может быть ниже hp_hz.
+    Возвращает (bins, amplitude)."""
     used = window_data[:MAX_TONE_WINDOWS]
     weighted = [v * hann for v in used]
     n = np.arange(fft_len, dtype=np.float64)
@@ -492,23 +783,43 @@ def estimate_tone(window_data, hann, norm, fft_len, freq_bins):
 
     best_f = float(freq_bins)
     best_a = amp_at(best_f)
-    for step in np.linspace(best_f - 0.5, best_f + 0.5, 41):
-        a = amp_at(float(step))
-        if a > best_a:
-            best_a, best_f = a, float(step)
-    for step in np.linspace(best_f - 0.025, best_f + 0.025, 51):
-        a = amp_at(float(step))
-        if a > best_a:
-            best_a, best_f = a, float(step)
+
+    def refine(lo, hi, count):
+        nonlocal best_f, best_a
+        lo = max(lo, min_bin)
+        hi = max(hi, lo)
+        for step in np.linspace(lo, hi, count):
+            a = amp_at(float(step))
+            if a > best_a:
+                best_a, best_f = a, float(step)
+
+    refine(best_f - 0.5, best_f + 0.5, 41)
+    refine(best_f - 0.025, best_f + 0.025, 51)
     return best_f, best_a
 
 
-def analyse_segments(segments, sample_rate_hz, fft_len, warnings, fft_csv_path):
+def analyse_segments(segments, sample_rate_hz, fft_len, warnings, fft_csv_path,
+                     hp_hz=0.0):
     """Docs/04 §4 п.3: DC removal (вычитание среднего), окно Ханна, односторонний
-    амплитудный спектр с масштабом 2 / sum(hann)."""
+    амплитудный спектр с масштабом 2 / sum(hann). sample_rate_hz здесь —
+    ЭФФЕКТИВНАЯ частота (measured_odr_mhz, Docs/04 §2 @0x20), поэтому частоты
+    пиков и длительности участков получаются исправленными. ФВЧ --hp-hz —
+    обнуление бинов спектра ниже hp_hz (нулевая фаза), вершина никогда не будет
+    ниже hp_hz."""
     hann = np.hanning(fft_len)
     norm = 2.0 / hann.sum()          # Docs/04 §4 п.3: single-sided amplitude
     freqs = np.fft.rfftfreq(fft_len, d=1.0 / sample_rate_hz)
+    first_bin, masked_top = hp_first_bin(hp_hz, fft_len, sample_rate_hz)
+    if hp_hz <= 0.0:
+        print("[FFT] high-pass: отключён (--hp-hz 0)")
+    else:
+        print("[FFT] high-pass: %.2f Hz (bins 0..%d masked, f < %.2f Гц, fft_len %d "
+              "@ %.3f Hz)" % (hp_hz, first_bin - 1, masked_top, fft_len,
+                              sample_rate_hz))
+        if 2.0 * hp_hz >= sample_rate_hz:
+            print("[FFT] WARN: --hp-hz %.2f Гц >= Найквиста (%.3f Гц при %.3f Гц) — "
+                  "почти весь спектр замаскирован, вершины ниже Найквиста не будут "
+                  "найдены" % (hp_hz, sample_rate_hz / 2.0, sample_rate_hz))
     results = []
     for num, seg in enumerate(segments, start=1):
         n = len(seg.x)
@@ -530,17 +841,25 @@ def analyse_segments(segments, sample_rate_hz, fft_len, warnings, fft_csv_path):
                 acc[name] += np.abs(np.fft.rfft(v * hann)) * norm
         for name in ("x", "y", "z"):
             acc[name] /= float(windows)
+            # Docs/04 §4 п.3 (ФВЧ): обнуляем бины ниже hp_hz ПОСЛЕ суммирования окон
+            # (линейность) — постоянная (бин 0) замаскирована как и раньше.
+            acc[name][:first_bin] = 0.0
         peaks = {}
         for name in ("x", "y", "z"):
-            k, delta = find_peak_bin(acc[name])
-            fbins, amp = estimate_tone(win[name], hann, norm, fft_len, k + delta)
+            k, delta = find_peak_bin(acc[name], first_bin)
+            fbins, amp = estimate_tone(win[name], hann, norm, fft_len, k + delta,
+                                       min_bin=float(first_bin))
             peaks[name] = (fbins * sample_rate_hz / float(fft_len), amp)
         results.append({"num": num, "seg": seg, "samples": n, "windows": windows,
-                        "peaks": peaks, "spec": acc})
+                        "peaks": peaks, "spec": acc, "clip": dict(seg.clip),
+                        "dropped": seg.dropped})
         print("[FFT] segment %d: blocks %u..%u (%d), samples %d (%.3f s), "
-              "windows %d x %d"
+              "windows %d x %d, clipping X%d Y%d Z%d"
               % (num, seg.first_seq, seg.last_seq, seg.blocks, n,
-                 n / float(sample_rate_hz), windows, fft_len))
+                 n / float(sample_rate_hz), windows, fft_len,
+                 seg.clip["x"], seg.clip["y"], seg.clip["z"]))
+        if seg.dropped:
+            print("      --spike-drop: из участка исключено сэмплов: %d" % seg.dropped)
         for name in ("x", "y", "z"):
             f, a = peaks[name]
             print("      %s peak: %8.2f Hz  %9.6f g" % (name.upper(), f, a))
@@ -554,9 +873,12 @@ def analyse_segments(segments, sample_rate_hz, fft_len, warnings, fft_csv_path):
                                 "%.9f" % r["spec"]["x"][i],
                                 "%.9f" % r["spec"]["y"][i],
                                 "%.9f" % r["spec"]["z"][i]])
-        warnings.append("[FFT] OK: %s — %d участков, fft_len=%d (%.3f Гц/бин)"
+        warnings.append("[FFT] OK: %s — %d участков, fft_len=%d (%.6f Гц/бин, "
+                        "частоты по эффективной частоте %.3f Гц, бины < %s Гц "
+                        "замаскированы)"
                         % (fft_csv_path, len(results), fft_len,
-                           sample_rate_hz / float(fft_len)))
+                           sample_rate_hz / float(fft_len), sample_rate_hz,
+                           "0" if hp_hz <= 0.0 else "%.2f" % hp_hz))
     elif fft_csv_path:
         warnings.append("[FFT] WARN: БПФ-участков нет — %s не записан" % fft_csv_path)
     return results
@@ -566,9 +888,12 @@ def analyse_segments(segments, sample_rate_hz, fft_len, warnings, fft_csv_path):
 
 
 def segment_arrays(seg, sample_rate_hz):
-    """Массивы участка: время по номинальной сетке (с) и AC-составляющие (g) после
+    """Массивы участка: время по сетке sample_index (с) и AC-составляющие (g) после
     вычитания среднего ПО УЧАСТКУ. Участки не сшиваются через дырки (Docs/04 §4 п.3),
-    поэтому и среднее считается на участке, а не на файле."""
+    поэтому и среднее считается на участке, а не на файле.
+    sample_index — счётчик номинальной сетки ODR (Docs/04 §3, находка A19) и НЕ
+    масштабируется: sample_rate_hz здесь эффективная частота (Docs/04 §2 @0x20),
+    поэтому t = index / эффективная частота — это исправленное время."""
     t = np.asarray(seg.idx, dtype=np.float64) / float(sample_rate_hz)
     x = np.asarray(seg.x, dtype=np.float64)
     y = np.asarray(seg.y, dtype=np.float64)
@@ -576,14 +901,17 @@ def segment_arrays(seg, sample_rate_hz):
     return t, x - x.mean(), y - y.mean(), z - z.mean()
 
 
-def segment_stft(t, x, y, z, sample_rate_hz, win, hop):
+def segment_stft(t, x, y, z, sample_rate_hz, win, hop, hp_hz=0.0):
     """STFT векторной величины трёх осей: |S| = sqrt(Sx^2 + Sy^2 + Sz^2), окно
     Ханна, односторонний амплитудный масштаб 2/sum(hann) (Docs/04 §4 п.3) ->
-    дБ относительно 1 g (dBg). Возвращает (freqs, mag_lin, db, frame_time)."""
+    дБ относительно 1 g (dBg). Возвращает (freqs, mag_lin, db, frame_time).
+    sample_rate_hz — ЭФФЕКТИВНАЯ частота; hp_hz — тот же ФВЧ обнулением бинов
+    (нулевая фаза), что и в файловом БПФ."""
     n = len(x)
     hann = np.hanning(win)
     norm = 2.0 / hann.sum()
     freqs = np.fft.rfftfreq(win, d=1.0 / sample_rate_hz)
+    first_bin, _ = hp_first_bin(hp_hz, win, sample_rate_hz)
     frames = 0 if n < win else ((n - win) // hop + 1)
     mag = np.zeros((len(freqs), max(frames, 1)), dtype=np.float64)
     ft = np.zeros(max(frames, 1), dtype=np.float64)
@@ -593,13 +921,14 @@ def segment_stft(t, x, y, z, sample_rate_hz, win, hop):
         for v in (x, y, z):
             sp = np.abs(np.fft.rfft(v[s] * hann)) * norm
             acc += sp * sp
+        acc[:first_bin] = 0.0       # ФВЧ --hp-hz в спектрограмме (Docs/04 §4 п.3)
         mag[:, i] = np.sqrt(acc)
         ft[i] = t[i * hop + win // 2]
     db = 20.0 * np.log10(np.maximum(mag, 1e-9))
     return freqs, mag, db, ft
 
 
-def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax):
+def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax, hp_hz=0.0):
     """Авто-выбор 1..2 самых сильных транзиентных интервалов по спектрограмме
     (Docs/04 §4 п.4). Кандидат — непрерывная группа фреймов с энергией в полосе
     выше уровня шума (слияние групп ближе ZOOM_MERGE_GAP_S), обязательны
@@ -607,12 +936,15 @@ def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax):
     (т.е. вибрация, а не медленный дрейф; узкий резонансный пик — законный
     транзиент, поэтому шириной полосы он НЕ отбраковывается, она только
     сообщается). stfts — по одному entry на участок (через дырку не сшиваем).
+    hp_hz — нижняя граница поиска (тот же ФВЧ, что и в БПФ): медленный дрейф не
+    может быть выбран вибрационным транзиентом.
     Возвращает список dict(t0, t1, f_peak, bandwidth, strength, seg) по t0."""
     hop = STFT_HOP
     step = hop / float(sample_rate_hz)
     cand = []
     for num, (freqs, mag, db, ft) in enumerate(stfts, start=1):
-        band = (freqs >= fmin) & (freqs <= fmax)
+        lo_lim = max(float(fmin), float(hp_hz))
+        band = (freqs >= lo_lim) & (freqs <= fmax)
         if not np.any(band) or mag.shape[1] == 0:
             continue
         energy = (mag[band, :] ** 2).sum(axis=0)
@@ -669,10 +1001,12 @@ def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax):
     return picked
 
 
-def refine_tone_hz(v, hann, sample_rate_hz, freq_hz):
+def refine_tone_hz(v, hann, sample_rate_hz, freq_hz, min_hz=0.0):
     """Уточнение частоты и амплитуды тона прямым ДПХ (off-bin) на окне Ханна с
     масштабом 2/sum(hann): вершина между бинами занижается (scalloping loss),
-    поэтому амплитуда снимается на уточнённой частоте (Docs/04 §4 п.3)."""
+    поэтому амплитуда снимается на уточнённой частоте (Docs/04 §4 п.3).
+    min_hz — нижняя граница уточнения (ФВЧ --hp-hz): возвращённая частота не
+    может быть ниже min_hz."""
     length = len(v)
     n = np.arange(length, dtype=np.float64)
     weighted = v * hann
@@ -684,26 +1018,29 @@ def refine_tone_hz(v, hann, sample_rate_hz, freq_hz):
             return 0.0
         return norm * abs(np.dot(weighted, np.exp(-2j * np.pi * f * n / float(sample_rate_hz))))
 
-    best_f = float(freq_hz)
+    best_f = max(float(freq_hz), float(min_hz))
     best_a = amp(best_f)
     for k in range(-3, 4):
-        f = best_f + k * df
+        f = max(best_f + k * df, float(min_hz))
         a = amp(f)
         if a > best_a:
             best_a, best_f = a, f
     for k in range(-10, 11):
-        f = best_f + k * (df / 20.0)
+        f = max(best_f + k * (df / 20.0), float(min_hz))
         a = amp(f)
         if a > best_a:
             best_a, best_f = a, f
     return best_f, best_a
 
 
-def zoom_spectrum(ac, sample_rate_hz, t0, t1, fmin, fmax, nfft):
+def zoom_spectrum(ac, sample_rate_hz, t0, t1, fmin, fmax, nfft, hp_hz=0.0):
     """Высокоразрешающий БПФ одного интервала внутри ОДНОГО участка: отбор по
-    номинальному времени, DC removal (среднее интервала), окно Ханна по фактической
-    длине, zero-padding до >= nfft, масштаб 2/sum(hann) (Docs/04 §4 п.3).
-    Возвращает (freqs, {"x","y","z": mag}, {axis: (Hz, g)}) либо None."""
+    номинальному времени (индекс / эффективная частота), DC removal (среднее
+    интервала), окно Ханна по фактической длине, zero-padding до >= nfft,
+    масштаб 2/sum(hann) (Docs/04 §4 п.3). hp_hz — ФВЧ обнулением бинов ПЕРЕД
+    выбором вершины (Docs/04 §4 п.3), поэтому медленный дрейф не маскирует
+    вибрационный пик. Возвращает (freqs, {"x","y","z": mag}, {axis: (Hz, g)},
+    length) либо None."""
     t, x, y, z = ac
     sel = (t >= t0) & (t <= t1)
     length = int(np.count_nonzero(sel))
@@ -721,16 +1058,23 @@ def zoom_spectrum(ac, sample_rate_hz, t0, t1, fmin, fmax, nfft):
     freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate_hz)
     mags = {name: np.abs(np.fft.rfft(data[name] * hann, n=n)) * norm
             for name in ("x", "y", "z")}
+    if hp_hz > 0.0:
+        first_bin, _ = hp_first_bin(hp_hz, n, sample_rate_hz)
+        for name in ("x", "y", "z"):
+            mags[name][:first_bin] = 0.0
     peaks = {}
     for name in ("x", "y", "z"):
         mag = mags[name]
         band = (freqs >= fmin) & (freqs <= fmax)
+        if hp_hz > 0.0:
+            band = band & (freqs >= hp_hz)
         if not np.any(band) or float(mag[band].max()) <= 0.0:
             peaks[name] = (0.0, 0.0)
             continue
         idx = int(np.argmax(np.where(band, mag, -1.0)))
         f0 = float(freqs[idx])
-        peaks[name] = refine_tone_hz(data[name], hann, sample_rate_hz, f0)
+        peaks[name] = refine_tone_hz(data[name], hann, sample_rate_hz, f0,
+                                     min_hz=max(float(fmin), float(hp_hz)))
     return freqs, mags, peaks, length
 
 
@@ -751,8 +1095,11 @@ def plot_log(segments, sample_rate_hz, args, file_label):
          выбранных интервалов;
       2) спектрограмма |S| = sqrt(Sx^2+Sy^2+Sz^2) в dBg (окно Ханна 1024, hop 256,
          inferno) в полосе [fmin, fmax] с метками пиков интервалов;
-      3) высокоразрешающий БПФ (Hann, zero-padding >= 65536) выбранного или
-         авто-найденного интервала, пик и амплитуда — в заголовке панели.
+       3) высокоразрешающий БПФ (Hann, zero-padding >= 65536) выбранного или
+          авто-найденного интервала, пик и амплитуда — в заголовке панели.
+    sample_rate_hz — ЭФФЕКТИВНАЯ частота (measured_odr_mhz / --nominal-odr,
+    Docs/04 §2 @0x20): и время, и частоты панелей строятся по ней. ФВЧ args.hp_hz
+    применяется к спектрограмме и к зум-БПФ так же, как к файловому БПФ.
     matplotlib импортируется только здесь: без --plot/--plot-out он не нужен.
     Без --plot (только PNG) берётся безоконный бэкенд Agg.
     Возвращает (код возврата, summary интервалов)."""
@@ -771,7 +1118,8 @@ def plot_log(segments, sample_rate_hz, args, file_label):
         return 1, []
 
     ac = [segment_arrays(s, sample_rate_hz) for s in segments]
-    stfts = [segment_stft(t, x, y, z, sample_rate_hz, STFT_WIN, STFT_HOP)
+    hp = float(getattr(args, "hp_hz", DEFAULT_HP_HZ))
+    stfts = [segment_stft(t, x, y, z, sample_rate_hz, STFT_WIN, STFT_HOP, hp_hz=hp)
              for (t, x, y, z) in ac]
 
     if args.t_start is not None or args.t_end is not None:
@@ -782,7 +1130,8 @@ def plot_log(segments, sample_rate_hz, args, file_label):
         windows = [(float(args.t_start), float(args.t_end))]
         mode = "ручной"
     else:
-        det = detect_vibration_intervals(stfts, sample_rate_hz, args.fmin, args.fmax)
+        det = detect_vibration_intervals(stfts, sample_rate_hz, args.fmin, args.fmax,
+                                         hp_hz=hp)
         windows = [(d["t0"], d["t1"]) for d in det]
         mode = "авто"
         if not windows:
@@ -810,6 +1159,10 @@ def plot_log(segments, sample_rate_hz, args, file_label):
             mode = "авто (транзиентов с пиком выше %.1f Гц выше уровня шума нет, " \
                    "взят самый энергичный кадр %.3f..%.3f с)" % (ZOOM_MIN_FREQ_HZ, w0, w1)
 
+    print("[PLOT] частота осей: %.3f Гц (эффективная: measured ODR по умолчанию, "
+          "Docs/04 §2 @0x20), ФВЧ: %s"
+          % (sample_rate_hz,
+             "отключён (--hp-hz 0)" if hp <= 0.0 else "%.2f Гц" % hp))
     print("[PLOT] интервалы (%s): %s"
           % (mode, ", ".join("%.3f..%.3f с" % (w[0], w[1]) for w in windows)))
 
@@ -818,7 +1171,8 @@ def plot_log(segments, sample_rate_hz, args, file_label):
     for wi, (t0, t1) in enumerate(windows, start=1):
         got = []
         for i, a in enumerate(ac):
-            res = zoom_spectrum(a, sample_rate_hz, t0, t1, args.fmin, args.fmax, ZOOM_NFFT)
+            res = zoom_spectrum(a, sample_rate_hz, t0, t1, args.fmin, args.fmax,
+                                ZOOM_NFFT, hp_hz=hp)
             if res is not None:
                 got.append((i + 1, res))
         if not got:
@@ -864,7 +1218,7 @@ def plot_log(segments, sample_rate_hz, args, file_label):
     for (t0, t1) in windows:
         ax_t.axvspan(t0, t1, color="orange", alpha=0.18)
     ax_t.set_xlim(min(a[0][0] for a in ac), max(a[0][-1] for a in ac))
-    ax_t.set_xlabel("t, с (номинальная сетка sample_index)")
+    ax_t.set_xlabel("t, с (sample_index / эффективная частота)")
     ax_t.set_ylabel("a, g (AC)")
     ax_t.set_title("Временной ряд: среднее вычтено на участке; пунктир — границы "
                    "участков, оранжевое — выбранные интервалы")
@@ -926,8 +1280,9 @@ def plot_log(segments, sample_rate_hz, args, file_label):
         ax_f.set_ylabel("|S|, g")
         ax_f.legend(loc="upper right", fontsize=8)
 
-    fig.suptitle("%s: %d Гц, полоса %.1f..%.1f Гц, участков %d"
-                 % (file_label, sample_rate_hz, args.fmin, args.fmax, len(segments)))
+    fig.suptitle("%s: %.3f Гц (эффективная), полоса %.1f..%.1f Гц, ФВЧ %s, участков %d"
+                 % (file_label, sample_rate_hz, args.fmin, args.fmax,
+                    "выкл" if hp <= 0.0 else "%.2f Гц" % hp, len(segments)))
     rc = 0
     if args.plot_out:
         try:
@@ -993,12 +1348,17 @@ def i16(value):
     return v
 
 
-def build_file_header_bytes(lsb_per_g, sample_rate_hz, fs_g=16):
+def build_file_header_bytes(lsb_per_g, sample_rate_hz, fs_g=16,
+                            measured_odr_mhz=0, reset_cause=0):
+    """Заголовок файла по Docs/04 §2, включая новые поля @0x20/@0x24."""
     hdr = bytearray(FILE_HEADER_SIZE)
     struct.pack_into(FILE_HEADER_FMT, hdr, 0, MAGIC, VLOG_VERSION, FILE_HEADER_SIZE,
                      sample_rate_hz, fs_g, lsb_per_g, BMI160_ACC_CONF,
                      BMI160_ACC_RANGE, BMI160_FIFO_CFG0, BMI160_FIFO_CFG1,
-                     BLOCK_SIZE, MAX_SAMPLES_PER_BLOCK, BMI160_CHIP_ID, 0)
+                     BLOCK_SIZE, MAX_SAMPLES_PER_BLOCK, BMI160_CHIP_ID,
+                     measured_odr_mhz, reset_cause, 0)
+    # measured_odr_mhz (@0x20) и reset_cause (@0x24) обязаны быть упакованы ДО
+    # расчёта hdr_crc32: они входят в покрытие CRC 0x00..0x3B (Docs/04 §2).
     struct.pack_into("<I", hdr, HDR_CRC_OFF,
                      zlib.crc32(bytes(hdr[:HDR_CRC_OFF])) & 0xFFFFFFFF)
     return hdr
@@ -1147,9 +1507,275 @@ def run_transient_tests():
     return checks
 
 
+# --- синтетические файлы этапа ODR / HPF / SPIKE ---
+ST_MO_BLOCKS = 20                  # 13600 сэмплов: хватает на одно окно 8192
+ST_MO_TRUE_RATE_HZ = 1616.0        # физическая частота, с которой сыпанул датчик
+ST_MO_MEASURED_MHZ = 1616000       # Docs/04 §2 @0x20 (мГц)
+ST_MO_RESET_CAUSE = 0x11           # Docs/04 §2 @0x24: 0x01|0x10 = IWDG|POR
+                                   # (маска из постановки; PIN|POR по той же таблице = 0x18)
+
+
+def build_measured_odr_bytes(lsb_per_g=DEFAULT_LSB_PER_G):
+    """Номинал в заголовке 1600 Гц, но сэмплы реально сгенерированы на 1616.000 Гц
+    (t = n / 1616.0): ODR датчика измерен TIM2 и записан в @0x20. Проверяет, что
+    коррекция эффективной частотой реальна, а не декоративна (Docs/04 §2 @0x20)."""
+    out = bytearray(build_file_header_bytes(lsb_per_g, DEFAULT_SAMPLE_RATE_HZ,
+                                            measured_odr_mhz=ST_MO_MEASURED_MHZ,
+                                            reset_cause=ST_MO_RESET_CAUSE))
+    for seq in range(ST_MO_BLOCKS):
+        index = seq * MAX_SAMPLES_PER_BLOCK
+        samples = []
+        for i in range(MAX_SAMPLES_PER_BLOCK):
+            # сетка sample_index — номинальная (Docs/04 §3), физическое время —
+            # деление на ИЗМЕРЕННУЮ частоту:
+            t = (index + i) / ST_MO_TRUE_RATE_HZ
+            s = math.sin(2.0 * math.pi * ST_SINE_HZ * t)
+            samples.append((i16((ST_DC_G + ST_AMP_X_G * s) * lsb_per_g),
+                            i16((ST_DC_G + ST_AMP_Y_G * s) * lsb_per_g),
+                            i16(ST_Z_DC_G * lsb_per_g)))
+        out += build_block_bytes(seq, index, MAX_SAMPLES_PER_BLOCK, 0, 25, samples)
+    return bytes(out)
+
+
+def run_measured_odr_tests():
+    """Docs/04 §2 @0x20/@0x24: разбор новых полей заголовка и коррекция частоты."""
+    data = build_measured_odr_bytes()
+    warnings = []
+    header = parse_file_header(data, warnings)
+    blocks, stats = parse_blocks(data, warnings)
+    segs = build_segments(blocks, header["lsb_per_g"], [])
+    odr_warnings = []
+    eff = effective_rate_hz(header, False, odr_warnings)
+    nom_warnings = []
+    forced = effective_rate_hz(header, True, nom_warnings)
+    checks = []
+    checks.append(("новый заголовок принят: hdr_crc32 валиден (@0x20/@0x24 внутри "
+                   "0x00..0x3B), measured_odr_mhz=%d, reset_cause=0x%02X, header_ok=%s"
+                   % (header.get("measured_odr_mhz", -1), header.get("reset_cause", -1),
+                      header["header_ok"]),
+                   header["header_ok"]
+                   and header["measured_odr_mhz"] == ST_MO_MEASURED_MHZ
+                   and header["reset_cause"] == ST_MO_RESET_CAUSE))
+    checks.append(("effective rate = измеренная %.3f Гц (номинал %d Гц); "
+                   "--nominal-odr -> %.1f Гц" % (eff, DEFAULT_SAMPLE_RATE_HZ, forced),
+                   abs(eff - ST_MO_TRUE_RATE_HZ) <= 1e-9
+                   and abs(forced - float(DEFAULT_SAMPLE_RATE_HZ)) <= 1e-9))
+    res_m = analyse_segments(segs, eff, DEFAULT_FFT_LEN, [], None, hp_hz=DEFAULT_HP_HZ)
+    res_n = analyse_segments(segs, forced, DEFAULT_FFT_LEN, [], None,
+                             hp_hz=DEFAULT_HP_HZ)
+    if res_m and res_n:
+        fx_m, ax_m = res_m[0]["peaks"]["x"]
+        fx_n, ax_n = res_n[0]["peaks"]["x"]
+        # При разборе с номиналом 1600 Гц тон, реально отсчитанный на 1616 Гц,
+        # уходит ВНИЗ на 1600/1616: 120 * 1600 / 1616 = %.2f Гц.
+        want_n = ST_SINE_HZ * DEFAULT_SAMPLE_RATE_HZ / ST_MO_TRUE_RATE_HZ
+        checks.append(("измеренный ODR: X пик %.2f Hz / %.4f g (ожид. %.2f Hz / %.1f g, "
+                       "допуск 1.0 Гц и 0.03 g)" % (fx_m, ax_m, ST_SINE_HZ, ST_AMP_X_G),
+                       abs(fx_m - ST_SINE_HZ) <= 1.0 and abs(ax_m - ST_AMP_X_G) <= 0.03))
+        checks.append(("--nominal-odr: X пик %.2f Hz / %.4f g -> ошибка %+0.2f Гц "
+                       "(ожидаем %.2f Hz = 120*1600/1616, расхождение с истиной "
+                       "%.2f Гц >= 1.0 Гц): коррекция реальна"
+                       % (fx_n, ax_n, fx_n - ST_SINE_HZ, want_n,
+                          abs(fx_n - ST_SINE_HZ)),
+                       abs(fx_n - want_n) <= 1.0 and abs(fx_n - ST_SINE_HZ) >= 1.0))
+    rc_11 = reset_cause_text(0x11)
+    rc_18 = reset_cause_text(0x18)
+    rc_all = reset_cause_text(0x3F)
+    checks.append(("reset_cause_text(0x11) = %s: по таблице Docs/04 §2 (0x01 IWDG, "
+                   "0x02 WWDG, 0x04 SFTR, 0x08 PIN, 0x10 POR, 0x20 BOR) это IWDG+POR; "
+                   "названы именно они" % rc_11,
+                   "IWDG" in rc_11 and "POR" in rc_11
+                   and all(n not in rc_11 for n in ("WWDG", "SFTR", "PIN", "BOR"))))
+    checks.append(("reset_cause_text(0x18) = %s: PIN и POR названы, IWDG нет; полная "
+                   "маска 0x3F = %s; пустая = %s"
+                   % (rc_18, rc_all, reset_cause_text(0)),
+                   "PIN" in rc_18 and "POR" in rc_18 and "IWDG" not in rc_18
+                   and all(name in rc_all for _, name in RESET_CAUSE_NAMES)
+                   and reset_cause_text(0) == "0x00 (нет данных)"
+                   and reset_cause_text(0x80).endswith("0x80?)")))
+    return checks
+
+
+ST_DRIFT_BLOCKS = 18               # 12240 сэмплов: окно 8192 помещается
+ST_DRIFT_BASE_G = 1.0              # постоянная составляющая
+ST_DRIFT_TILT_HZ = 0.2             # медленный наклон руки (Docs/04 §4 п.3)
+ST_DRIFT_TILT_G = 0.5              # большая амплитуда: маскирует полезный тон
+ST_DRIFT_TONE_G = 0.2              # реальная вибрация 120 Гц только на X
+DRIFT_MASKED_MAX_G = 0.001         # верхняя амплитуда замаскированного дрейфа (Y/Z)
+
+
+def build_drift_bytes(lsb_per_g=DEFAULT_LSB_PER_G,
+                      sample_rate_hz=DEFAULT_SAMPLE_RATE_HZ):
+    """DC 1.0 g + большой медленный дрейф 0.5 g @ 0.2 Гц на всех осях + настоящая
+    вибрация 0.2 g @ 120 Гц только на X. Проверяет ФВЧ --hp-hz (Docs/04 §4 п.3)."""
+    out = bytearray(build_file_header_bytes(lsb_per_g, sample_rate_hz))
+    for seq in range(ST_DRIFT_BLOCKS):
+        samples = []
+        for i in range(MAX_SAMPLES_PER_BLOCK):
+            t = (seq * MAX_SAMPLES_PER_BLOCK + i) / float(sample_rate_hz)
+            tilt = ST_DRIFT_TILT_G * math.sin(2.0 * math.pi * ST_DRIFT_TILT_HZ * t)
+            tone = ST_DRIFT_TONE_G * math.sin(2.0 * math.pi * ST_SINE_HZ * t)
+            samples.append((i16((ST_DRIFT_BASE_G + tilt + tone) * lsb_per_g),
+                            i16((ST_DRIFT_BASE_G + tilt) * lsb_per_g),
+                            i16((ST_DRIFT_BASE_G + tilt) * lsb_per_g)))
+        out += build_block_bytes(seq, seq * MAX_SAMPLES_PER_BLOCK,
+                                 MAX_SAMPLES_PER_BLOCK, 0, 26, samples)
+    return bytes(out)
+
+
+def run_drift_tests():
+    """ФВЧ --hp-hz (Docs/04 §4 п.3): медленный дрейф не должен маскировать пик."""
+    data = build_drift_bytes()
+    warnings = []
+    header = parse_file_header(data, warnings)
+    blocks, stats = parse_blocks(data, warnings)
+    segs = build_segments(blocks, header["lsb_per_g"], [])
+    rate = effective_rate_hz(header, False, [])
+    res_hp = analyse_segments(segs, rate, DEFAULT_FFT_LEN, [], None,
+                              hp_hz=DEFAULT_HP_HZ)
+    res_off = analyse_segments(segs, rate, DEFAULT_FFT_LEN, [], None, hp_hz=0.0)
+    checks = []
+    if not (res_hp and res_off):
+        return [("участков БПФ для теста дрейфа не получилось (fft_len %d, сэмплов %d)"
+                 % (DEFAULT_FFT_LEN, len(segs[0].x) if segs else 0), False)]
+    f_hp = {name: res_hp[0]["peaks"][name] for name in ("x", "y", "z")}
+    f_off = {name: res_off[0]["peaks"][name] for name in ("x", "y", "z")}
+    checks.append(("ФВЧ %.1f Гц: X пик %.2f Hz / %.4f g (ожид. %.2f Hz / %.2f g, допуск "
+                   "1.5 Гц и 0.05 g) — дрейф %.1f Гц masking не помешал"
+                   % (DEFAULT_HP_HZ, f_hp["x"][0], f_hp["x"][1], ST_SINE_HZ,
+                      ST_DRIFT_TONE_G, ST_DRIFT_TILT_HZ),
+                   abs(f_hp["x"][0] - ST_SINE_HZ) <= 1.5
+                   and abs(f_hp["x"][1] - ST_DRIFT_TONE_G) <= 0.05))
+    small = max(f_hp["y"][1], f_hp["z"][1])
+    checks.append(("ФВЧ %.1f Гц: Y/Z (только дрейф %.1f g @ %.1f Гц) дают пик не более "
+                   "%.4f g (измерено %.4f / %.4f g) и частоту >= %.1f Гц: пики ниже ФВЧ "
+                   "не сообщаются" % (DEFAULT_HP_HZ, ST_DRIFT_TILT_G, ST_DRIFT_TILT_HZ,
+                                      DRIFT_MASKED_MAX_G, f_hp["y"][1], f_hp["z"][1],
+                                      DEFAULT_HP_HZ),
+                   small <= DRIFT_MASKED_MAX_G
+                   and all(f_hp[n][0] >= DEFAULT_HP_HZ for n in ("x", "y", "z"))))
+    checks.append(("--hp-hz 0: дрейф доминирует — X пик %.2f Hz / %.4f g (< %.1f Гц и "
+                   "намного больше линии %.2f g: %.4f g), т.е. без ФВЧ полезный пик "
+                   "тонет" % (f_off["x"][0], f_off["x"][1], 1.0, ST_DRIFT_TONE_G,
+                              f_hp["x"][1]),
+                   f_off["x"][0] < 1.0 and f_off["x"][1] >= 0.4
+                   and f_off["x"][1] > 2.0 * f_hp["x"][1]))
+    return checks
+
+
+ST_SC_BLOCKS = 18                  # 12240 сэмплов
+ST_SC_BASE_G = 1.0                 # спокойный фон
+ST_SC_TONE_HZ = 10.0
+ST_SC_TONE_G = 0.01
+ST_SC_SPIKE_LSB = 12000            # Docs/04 §4: SPI-slew скачок (>> DEFAULT_SPIKE_LSB)
+# Спикулы — ПОСЛЕДНИЙ сэмпл блока (j=679): возврат к фону приходится на межблочную
+# границу, а межблочные переходы не проверяются (дырки lost > 0 / OVERFLOW реальны),
+# поэтому ровно 3 превышения на 3 импульса.
+ST_SC_SPIKE_AT = ((4, 679), (9, 679), (14, 679))
+ST_SC_CLIP_POS_AT = ((2, 100), (6, 300), (11, 500))    # Y = +32767
+ST_SC_CLIP_NEG_AT = ((3, 200), (7, 400), (12, 600))    # Y = -32768
+
+
+def build_spike_clip_bytes(lsb_per_g=DEFAULT_LSB_PER_G,
+                           sample_rate_hz=DEFAULT_SAMPLE_RATE_HZ):
+    """Спокойный фон + ровно 3 одиночные SPI-спикулы на X (+12000 LSB) и ровно 6
+    насыщенных сэмплов на Y (3 по +32767 и 3 по -32768) (Docs/04 §4, WARN-9)."""
+    spike_at = {(s, j) for (s, j) in ST_SC_SPIKE_AT}
+    clip_pos = {(s, j) for (s, j) in ST_SC_CLIP_POS_AT}
+    clip_neg = {(s, j) for (s, j) in ST_SC_CLIP_NEG_AT}
+    out = bytearray(build_file_header_bytes(lsb_per_g, sample_rate_hz))
+    for seq in range(ST_SC_BLOCKS):
+        samples = []
+        for i in range(MAX_SAMPLES_PER_BLOCK):
+            t = (seq * MAX_SAMPLES_PER_BLOCK + i) / float(sample_rate_hz)
+            s = ST_SC_TONE_G * math.sin(2.0 * math.pi * ST_SC_TONE_HZ * t)
+            x = i16((ST_SC_BASE_G + s) * lsb_per_g)
+            y = i16((ST_SC_BASE_G + s) * lsb_per_g)
+            z = i16((ST_SC_BASE_G + s) * lsb_per_g)
+            if (seq, i) in spike_at:
+                x += ST_SC_SPIKE_LSB          # одиночный выброс, следующий сэмпл — фон
+            if (seq, i) in clip_pos:
+                y = CLIP_POS_RAW
+            elif (seq, i) in clip_neg:
+                y = CLIP_NEG_RAW
+            samples.append((x, y, z))
+        out += build_block_bytes(seq, seq * MAX_SAMPLES_PER_BLOCK,
+                                 MAX_SAMPLES_PER_BLOCK, 0, 27, samples)
+    return bytes(out)
+
+
+def run_spike_clip_tests():
+    """Насыщение int16 и SPI slew gate (Docs/04 §4, WARN-9 прежнего SDloggerV3_1)."""
+    data = build_spike_clip_bytes()
+    warnings = []
+    header = parse_file_header(data, warnings)
+    blocks, stats = parse_blocks(data, warnings)
+    clip = analyse_clipping(blocks)
+    spikes = detect_spikes(blocks, DEFAULT_SPIKE_LSB)
+    rate = effective_rate_hz(header, False, [])
+    checks = []
+    want_total = ST_SC_BLOCKS * MAX_SAMPLES_PER_BLOCK
+    duty = {name: clip[name]["total"] / float(want_total) * 100.0
+            for name in ("x", "y", "z")}
+    rel_ok = all(abs(clip[n]["duty_pct"] - duty[n]) <= 1e-3 * duty[n]
+                 for n in ("x", "y", "z") if duty[n] > 0.0)
+    checks.append(("clipping: оба рельса считаются (raw == +32767 ИЛИ == -32768): "
+                   "X pos/neg %d/%d, Y pos/neg %d/%d = всего %d (3 по +32767 и 3 по "
+                   "-32768), Z %d/%d; ожидали Y pos=3 neg=3 total=6, X=Z=0"
+                   % (clip["x"]["pos"], clip["x"]["neg"], clip["y"]["pos"],
+                      clip["y"]["neg"], clip["y"]["total"], clip["z"]["pos"],
+                      clip["z"]["neg"]),
+                   clip["samples"] == want_total and stats["corrupt"] == 0
+                   and clip["x"]["total"] == 0 and clip["z"]["total"] == 0
+                   and clip["y"]["pos"] == 3 and clip["y"]["neg"] == 3
+                   and clip["y"]["total"] == 6))
+    checks.append(("clipping duty %%: Y %.6f %% == 6/%d*100 = %.6f %% (допуск 1e-3 "
+                   "относительно)" % (clip["y"]["duty_pct"], want_total, duty["y"]),
+                   rel_ok and clip["y"]["duty_pct"] > 0.0))
+    checks.append(("SPI slew gate (порог %d LSB = %.3f g): X помечено %d (ожид. %d), "
+                   "Y %d, Z %d — переходы с насыщенным концом в спикулу не считаются"
+                   % (DEFAULT_SPIKE_LSB, DEFAULT_SPIKE_LSB / float(header["lsb_per_g"]),
+                      spikes["counts"]["x"], len(ST_SC_SPIKE_AT), spikes["counts"]["y"],
+                      spikes["counts"]["z"]),
+                   spikes["counts"]["x"] == len(ST_SC_SPIKE_AT)
+                   and spikes["counts"]["y"] == 0 and spikes["counts"]["z"] == 0
+                   and spikes["total"] == len(ST_SC_SPIKE_AT)))
+    w = spikes["worst"]
+    checks.append(("worst spike: %s delta %d LSB @ sample_index %u (block #%u j=%u), "
+                   "ожидаем |delta - %d| <= 4 LSB и j=679 (возврат за границей блока "
+                   "не сравнивается)"
+                   % (w["axis"].upper(), w["delta"], w["index"], w["seq"], w["j"],
+                      ST_SC_SPIKE_LSB) if w else "worst spike не найден",
+                   w is not None and abs(w["delta"] - ST_SC_SPIKE_LSB) <= 4
+                   and all(item["j"] == 679 for item in spikes["flagged"])))
+    segs_plain = build_segments(blocks, header["lsb_per_g"], [])
+    segs_drop = build_segments(blocks, header["lsb_per_g"], [], spikes["by_block"])
+    n_plain = sum(len(s.x) for s in segs_plain)
+    n_drop = sum(len(s.x) for s in segs_drop)
+    checks.append(("по умолчанию спикула НЕ выбрасывается: сэмплов в участках БПФ %d "
+                   "(== %d разобранных), dropped %d"
+                   % (n_plain, want_total, sum(s.dropped for s in segs_plain)),
+                   n_plain == want_total and sum(s.dropped for s in segs_plain) == 0))
+    checks.append(("--spike-drop: из БПФ исключено ровно %d сэмплов -> %d (%d - %d), "
+                   "CSV как прежде содержит все %d"
+                   % (spikes["total"], n_drop, want_total, spikes["total"], want_total),
+                   n_drop == want_total - spikes["total"]
+                   and sum(s.dropped for s in segs_drop) == spikes["total"]))
+    res = analyse_segments(segs_plain, rate, DEFAULT_FFT_LEN, [], None,
+                           hp_hz=DEFAULT_HP_HZ)
+    seg_clip = res[0]["clip"] if res else {}
+    checks.append(("clipping по участкам БПФ ([FFT] segment): X %d Y %d Z %d (ожид. "
+                   "X0 Y%d Z0 для участка 0..%d)"
+                   % (seg_clip.get("x", -1), seg_clip.get("y", -1),
+                      seg_clip.get("z", -1), clip["y"]["total"], ST_SC_BLOCKS - 1),
+                   seg_clip == {"x": 0, "y": clip["y"]["total"], "z": 0}))
+    return checks
+
+
 def run_self_test(args):
     """Docs/04 §4 + Action 2: синтетический VLOG v1 -> проверка отката заголовка,
-    resync после битого блока, дырки sample_index, разбиения участков и БПФ."""
+    resync после битого блока, дырки sample_index, разбиения участков и БПФ,
+    новых полей заголовка @0x20/@0x24, ФВЧ, насыщения и SPI slew."""
     if np is None:
         print("[SELF-TEST] ERR: numpy обязателен для проверки БПФ: pip install numpy",
               file=sys.stderr)
@@ -1159,16 +1785,23 @@ def run_self_test(args):
     warnings = []
     header = parse_file_header(data, warnings)
     blocks, stats = parse_blocks(data, warnings)
+    # legacy-заголовок (reserved2 = нули): эффективная частота == номинальная
+    eff_rate = effective_rate_hz(header, args.nominal_odr, warnings)
+    clip = analyse_clipping(blocks)
+    spikes = detect_spikes(blocks, args.spike_lsb)
     print_summary("SELF-TEST (synthetic VLOG v1, %d блоков, %d сэмплов, %.2f Гц синус на X)"
                   % (ST_BLOCKS, ST_BLOCKS * MAX_SAMPLES_PER_BLOCK, ST_SINE_HZ),
-                  len(data), header, blocks, stats, warnings)
+                  len(data), header, blocks, stats, warnings, eff_rate=eff_rate,
+                  clip=clip, spikes=spikes)
 
-    segments = build_segments(blocks, header["lsb_per_g"], [])
+    segments = build_segments(blocks, header["lsb_per_g"], [],
+                              spikes["by_block"] if args.spike_drop else None)
     print("[SEG] участков БПФ: %d -> %s" % (len(segments),
                                             ", ".join("%d..%d (%d сэмплов)"
                                                      % (s.first_seq, s.last_seq, len(s.x))
                                                      for s in segments)))
-    results = analyse_segments(segments, header["sample_rate_hz"], fft_len, [], args.fft_csv)
+    results = analyse_segments(segments, eff_rate, fft_len, [], args.fft_csv,
+                               hp_hz=args.hp_hz)
 
     accepted = [b for b in blocks if not b.suspicious]
     after_corrupt = [b for b in accepted if b.seq == ST_CORRUPT_SEQ + 1]
@@ -1214,6 +1847,33 @@ def run_self_test(args):
                        abs(fx - ST_SINE_HZ) <= 1.0 and abs(fy - ST_SINE_HZ) <= 1.0
                        and abs(ax - ST_AMP_X_G) <= 0.03 and abs(ay - ST_AMP_Y_G) <= 0.03
                        and az <= 0.02))
+    # Обратная совместимость (Docs/04 §2): legacy-файл, где 0x20..0x27 = нули
+    legacy_warnings = []
+    legacy_header = parse_file_header(data, legacy_warnings)
+    hdr_lines = [w for w in legacy_warnings if w.startswith("[HDR]")]
+    warn_lines = [w for w in legacy_warnings if "WARN" in w]
+    legacy_eff = effective_rate_hz(legacy_header, False, [])
+    checks.append(("обратная совместимость: legacy-файл (reserved2 = нули) разобрался "
+                   "без новых предупреждений: measured_odr_mhz=%d (%s), reset_cause=%s, "
+                   "новых WARN строк в разборе заголовка: %d"
+                   % (legacy_header["measured_odr_mhz"],
+                      measured_odr_text(legacy_header["measured_odr_mhz"]),
+                      reset_cause_text(legacy_header["reset_cause"]), len(warn_lines)),
+                   legacy_header["header_ok"] and legacy_header["measured_odr_mhz"] == 0
+                   and legacy_header["reset_cause"] == 0 and len(warn_lines) == 0
+                   and any("measured_odr=not measured" in w for w in hdr_lines)
+                   and any("reset_cause=0x00 (нет данных)" in w for w in hdr_lines)))
+    checks.append(("обратная совместимость частоты: measured_odr_mhz=0 -> effective rate "
+                   "%.3f Гц == номинальный sample_rate_hz=%d Гц (corrupt/clipping/spike "
+                   "на чистом сигнале: %d / %d / %d при пороге %d LSB)"
+                   % (eff_rate, header["sample_rate_hz"], stats["corrupt"],
+                      clip["x"]["total"] + clip["y"]["total"] + clip["z"]["total"],
+                      spikes["total"], args.spike_lsb),
+                   eff_rate == float(header["sample_rate_hz"])
+                   and clip["samples"] == (ST_BLOCKS - 1) * MAX_SAMPLES_PER_BLOCK
+                   and clip["x"]["total"] == 0 and clip["y"]["total"] == 0
+                   and clip["z"]["total"] == 0
+                   and (args.spike_lsb == 0 or spikes["total"] == 0)))
     broken = bytearray(data)
     broken[0:4] = b"XXXX"
     fallback_warnings = []
@@ -1230,7 +1890,7 @@ def run_self_test(args):
 
     with tempfile.TemporaryDirectory() as tmp:
         csv_path = os.path.join(tmp, "self_test.csv")
-        write_csv(csv_path, blocks, header["lsb_per_g"], header["sample_rate_hz"], [])
+        write_csv(csv_path, blocks, header["lsb_per_g"], eff_rate, [])
         with open(csv_path, newline="") as f:
             rows = list(csv.reader(f))
         checks.append(("CSV экспорт на stdlib: %d строк данных, заголовок columns, "
@@ -1240,17 +1900,24 @@ def run_self_test(args):
                        and len(rows) - 1 == (ST_BLOCKS - 1) * MAX_SAMPLES_PER_BLOCK
                        and abs(float(rows[1][2]) - ST_DC_G) < 1e-3
                        and abs(float(rows[1][4]) - ST_Z_DC_G) < 1e-3))
+        checks.append(("CSV time_s = sample_index / эффективная частота (%.3f Гц), "
+                       "index не масштабируется: последняя строка index=%s -> t=%s с"
+                       % (eff_rate, rows[-1][0], rows[-1][1]),
+                       abs(float(rows[-1][1]) - float(rows[-1][0]) / eff_rate) <= 1e-6))
     checks.extend(run_edge_tests())
     checks.extend(run_transient_tests())
+    checks.extend(run_measured_odr_tests())
+    checks.extend(run_drift_tests())
+    checks.extend(run_spike_clip_tests())
 
     if np is not None and matplotlib_available():
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
             png = os.path.join(tmp, "self_test.png")
             manual = SimpleNamespace(plot=False, plot_out=png, t_start=1.0, t_end=4.0,
-                                     fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ)
-            rc, summ = plot_log(segments, header["sample_rate_hz"], manual,
-                                "SELF-TEST (ручное окно)")
+                                     fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ,
+                                     hp_hz=args.hp_hz)
+            rc, summ = plot_log(segments, eff_rate, manual, "SELF-TEST (ручное окно)")
             size = os.path.getsize(png) if os.path.exists(png) else 0
             checks.append(("3-панельный PNG через --plot-out (бэкенд Agg, %d dpi): "
                            "%d Б, окно 1.000..4.000 с, интервалов %d"
@@ -1266,17 +1933,17 @@ def run_self_test(args):
                                and abs(pk[1] - ST_AMP_X_G) <= 0.05))
             png2 = os.path.join(tmp, "self_test_auto.png")
             auto = SimpleNamespace(plot=False, plot_out=png2, t_start=None, t_end=None,
-                                   fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ)
-            rc2, summ2 = plot_log(segments, header["sample_rate_hz"], auto,
-                                  "SELF-TEST (авто-интервалы)")
+                                   fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ,
+                                   hp_hz=args.hp_hz)
+            rc2, summ2 = plot_log(segments, eff_rate, auto, "SELF-TEST (авто-интервалы)")
             size2 = os.path.getsize(png2) if os.path.exists(png2) else 0
             checks.append(("авто-выбор интервалов (без --t-start/--t-end): выбрано %d, "
                            "PNG %d Б" % (len(summ2), size2),
                            rc2 == 0 and size2 > 1000 and 1 <= len(summ2) <= ZOOM_MAX_INTERVALS))
             bad = SimpleNamespace(plot=False, plot_out=os.path.join(tmp, "x.png"),
                                   t_start=5.0, t_end=2.0, fmin=DEFAULT_FMIN_HZ,
-                                  fmax=DEFAULT_FMAX_HZ)
-            rc3, _ = plot_log(segments, header["sample_rate_hz"], bad, "SELF-TEST (ошибка окна)")
+                                  fmax=DEFAULT_FMAX_HZ, hp_hz=args.hp_hz)
+            rc3, _ = plot_log(segments, eff_rate, bad, "SELF-TEST (ошибка окна)")
             checks.append(("некорректная пара --t-start/--t-end (5.0 > 2.0) отклонена "
                            "с понятной ошибкой, код возврата 1", rc3 == 1))
     else:
@@ -1299,7 +1966,9 @@ def main(argv=None):
     verify_formats()
     ap = argparse.ArgumentParser(prog="tools/vlog2csv.py",
                                  description="Разбор VLOG v1 (Docs/04) в CSV + БПФ "
-                                             "+ графический разбор переходных вибраций")
+                                             "+ графический разбор переходных вибраций; "
+                                             "частоты/время по эффективной частоте "
+                                             "(measured_odr_mhz, Docs/04 §2 @0x20)")
     ap.add_argument("file", nargs="?", help="LOG_XXXX.BIN с карты")
     ap.add_argument("-o", "--csv", metavar="PATH", help="записать CSV")
     ap.add_argument("--fft", action="store_true",
@@ -1308,6 +1977,22 @@ def main(argv=None):
     ap.add_argument("--fft-len", type=int, default=DEFAULT_FFT_LEN,
                     help="длина окна Ханна (Docs/04 §4 п.3: 8192 или 16384)")
     ap.add_argument("--fft-csv", metavar="PATH", help="записать спектр участков")
+    ap.add_argument("--nominal-odr", action="store_true",
+                    help="принудительно считать частоты/время по номинальному "
+                         "sample_rate_hz, игнорируя measured_odr_mhz (Docs/04 §2 @0x20)")
+    ap.add_argument("--hp-hz", type=float, metavar="HZ", default=DEFAULT_HP_HZ,
+                    help="ФВЧ в БПФ: обнуление бинов ниже HZ Гц (Docs/04 §4 п.3); "
+                         "умолч. %.1f Гц, 0 = выключен" % DEFAULT_HP_HZ)
+    ap.add_argument("--spike-lsb", type=int, metavar="N", default=DEFAULT_SPIKE_LSB,
+                    help="порог SPI slew/спикулы по raw LSB: |raw[j]-raw[j-1]| > N "
+                         "помечается (Docs/04 §4, WARN-9); умолч. %d LSB (=%.1f g при "
+                         "%d LSB/g), 0 = выключено"
+                         % (DEFAULT_SPIKE_LSB,
+                            DEFAULT_SPIKE_LSB / float(DEFAULT_LSB_PER_G),
+                            DEFAULT_LSB_PER_G))
+    ap.add_argument("--spike-drop", action="store_true",
+                    help="исключить помеченные спикулой сэмплы ТОЛЬКО из участков БПФ; "
+                         "CSV всегда содержит все разобранные сэмплы")
     ap.add_argument("--plot", action="store_true",
                     help="окно matplotlib (plt.show()); требует matplotlib")
     ap.add_argument("--plot-out", metavar="PATH",
@@ -1331,6 +2016,10 @@ def main(argv=None):
         ap.error("--fft-len должен быть >= 64")
     if args.fmax <= args.fmin:
         ap.error("--fmax обязан быть больше --fmin")
+    if args.hp_hz < 0.0:
+        ap.error("--hp-hz не может быть отрицательным (0 = ФВЧ выключен)")
+    if args.spike_lsb < 0:
+        ap.error("--spike-lsb не может быть отрицательным (0 = детектор выключен)")
     if args.self_test:
         return run_self_test(args)
     if not args.file:
@@ -1344,14 +2033,19 @@ def main(argv=None):
         return 1
     header = parse_file_header(data, warnings)
     blocks, stats = parse_blocks(data, warnings)
+    # Docs/04 §2 @0x20: измеренный ODR используется по умолчанию, --nominal-odr
+    # возвращает номинал. Все частотные/временные оси идут от eff_rate.
+    eff_rate = effective_rate_hz(header, args.nominal_odr, warnings)
+    clip = analyse_clipping(blocks)
+    spikes = detect_spikes(blocks, args.spike_lsb)
     if args.csv:
         try:
-            write_csv(args.csv, blocks, header["lsb_per_g"],
-                      header["sample_rate_hz"], warnings)
+            write_csv(args.csv, blocks, header["lsb_per_g"], eff_rate, warnings)
         except OSError as exc:
             print("[CSV] ERR: %s" % exc, file=sys.stderr)
             return 1
-    print_summary(args.file, size, header, blocks, stats, warnings)
+    print_summary(args.file, size, header, blocks, stats, warnings, eff_rate=eff_rate,
+                  clip=clip, spikes=spikes)
 
     plot_requested = bool(args.plot) or args.plot_out is not None
     fft_requested = bool(args.fft) or args.fft_csv is not None
@@ -1365,12 +2059,21 @@ def main(argv=None):
               "(разбор и CSV выполнены).")
         return 0
 
-    segments = build_segments(blocks, header["lsb_per_g"], [])
+    segments = build_segments(blocks, header["lsb_per_g"], [],
+                              spikes["by_block"] if args.spike_drop else None)
+    if args.spike_drop:
+        dropped = sum(s.dropped for s in segments)
+        print("[FFT] NOTE: --spike-drop — из БПФ исключено сэмплов: %d (помечено "
+              "всего %d); CSV содержит все %d разобранных сэмплов"
+              % (dropped, spikes["total"], stats["samples"]))
+        if spikes["total"] and not dropped:
+            print("[FFT] NOTE: помеченные сэмплы не попали в участки БПФ "
+                  "(участков нет либо они короче fft_len)")
     if not args.no_fft:
-        analyse_segments(segments, header["sample_rate_hz"], args.fft_len, [],
-                         args.fft_csv)
+        analyse_segments(segments, eff_rate, args.fft_len, [], args.fft_csv,
+                         hp_hz=args.hp_hz)
     if plot_requested:
-        rc, _ = plot_log(segments, header["sample_rate_hz"], args, args.file)
+        rc, _ = plot_log(segments, eff_rate, args, args.file)
         return rc
     return 0
 

@@ -17,6 +17,9 @@
  *                                    строго после тактирования: BRR считается
  *                                    от APB2 = 84 МГц; целиком исключается из
  *                                    сборки при DEBUG_UART == 0 (config.h)
+ *   6a) boot_report_reset_cause()  — RCC->CSR (этап M3, Docs/06 §4, Docs/04 §2
+ *                                    0x24): строка [BOOT] Reset cause + маска
+ *                                    причин сброса + RMVF-сброс флагов
  *   7)  drv_bmi160_spi_init()      — false -> fault_blink_code1()
  *   8)  drv_bmi160_init_sensor()   — CHIP_ID != 0xD1 -> fault_blink_code1()
  *   9)  ring_init()                — кольцо 16 x 4096 байт в D1 SRAM
@@ -31,6 +34,11 @@
  *                                    наихудший 5.12 с при быстром LSI (Docs/05 §2.3,
  *                                    аудит W-10, этап D1.1);
  *                                    сбой init — [BOOT] WARN, не фатален и не молчалив
+ *   16a) boot_measure_odr_mhz()    — калибровка фактического ODR по TIM2 1 МГц
+ *                                    (этап M3, Docs/04 §2 0x20..0x23, Docs/05 §2.1):
+ *                                    окно >= 1600 сэмплов сетки кольца, ждёт через
+ *                                    __WFI(), кормит IWDG, предел 2.5 с -> 0 =
+ *                                    «не измерено»; ИДЁТ ДО build_file_header()
  *   17) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
  *   18) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
  *
@@ -348,6 +356,28 @@ typedef enum {
 #define VLOG_HDR_CRC_OFF 0x3Cu       /* u32: CRC32 от байт 0x00..0x3B */
 #define VLOG_HDR_CRC_COVER 0x3Cu     /* длина покрытия hdr_crc32 */
 
+/* --- reserved2[0..4] занят полезными полями (этап M3, Docs/04 §2) ---
+   0x20..0x23 — measured_odr_mhz (u32, МИЛЛИгерц): фактический ODR датчика,
+   измеренный на BOOT по TIM2 (1 МГц от HSE 8 МГц, Docs/01 §3). 1600000 =
+   1600.000 Гц. 0 = не измерено — это же значение стоит во всех файлах,
+   записанных до этапа, поэтому version остаётся 1 и старые файлы читаются
+   без изменений (Docs/04 §2 «not measured»).
+   0x24 — reset_cause_last (u8): маска причин последнего сброса из RCC->CSR
+   (Docs/06 §4). Оба поля обязаны быть записаны ДО расчёта hdr_crc32, потому
+   что входят в покрытие 0x00..0x3B. */
+#define VLOG_MEASURED_ODR_MHZ_OFF 0x20u /* u32 LE: миллигерц (Docs/04 §2) */
+#define VLOG_RESET_CAUSE_OFF 0x24u      /* u8: маска RCC->CSR (Docs/04 §2) */
+
+/* Маска причины сброса: биты выбраны по порядку флагов RCC->CSR (RM0090:
+   BOR 25, PIN 26, POR 27, SFT 28, IWDG 29, WWDG 30) и зафиксированы в
+   Docs/04 §2. 0 — флагов нет (либо файлы этапа до M3). */
+#define RST_CAUSE_IWDG 0x01u /* RCC_CSR_IWDGRSTF — сброс независимым watchdog */
+#define RST_CAUSE_WWDG 0x02u /* RCC_CSR_WWDGRSTF — окно watchdog */
+#define RST_CAUSE_SFTR 0x04u /* RCC_CSR_SFTRSTF  — программный сброс */
+#define RST_CAUSE_PIN  0x08u /* RCC_CSR_PINRSTF  — сброс по пину NRST */
+#define RST_CAUSE_POR  0x10u /* RCC_CSR_PORRSTF  — включение питания */
+#define RST_CAUSE_BOR  0x20u /* RCC_CSR_BORRSTF  — провал бор-детектора */
+
 /* Значения полей формата берутся из профиля include/config.h (Docs/02 §3,
    этап M2.1): заголовок файла обязан описывать ровно тот профиль, которым
    реально работает датчик, поэтому ACC_CONF / ACC_RANGE / FIFO_CONFIG_*
@@ -421,6 +451,18 @@ typedef enum {
    идёт через disk_write -> HAL_SD_WriteBlocks_DMA, и проверка адреса в
    lib/FatFs/diskio.c требует D1 SRAM + aligned(4) (Docs/01 §5). */
 static uint8_t log_file_header[VLOG_FILE_HEADER_SIZE] __attribute__((section(".d1ram"), aligned(4)));
+
+/* Фактический ODR датчика, миллигерц (этап M3, Docs/04 §2 0x20..0x23):
+   измеряется один раз на BOOT (boot_measure_odr_mhz()) и кладётся в заголовок
+   до расчёта hdr_crc32. 0 — не измерено (таймаут окна либо неправдоподобный
+   результат); старые файлы имеют там 0 и читаются как прежде. Не DMA-контекст:
+   обычная .bss (Docs/01 §5). */
+static uint32_t g_measured_odr_mhz;
+
+/* Причина последнего сброса, маска RST_CAUSE_* (этап M3, Docs/04 §2 0x24,
+   Docs/06 §4): снимается с RCC->CSR одним из первых действий BOOT и гасится
+   RMVF, чтобы следующий сбой наблюдался заново. Не DMA-контекст: .bss. */
+static uint8_t g_reset_cause_mask;
 
 /* Контекст тома FatFs: FATFS и FIL содержат по секторному буферу 512 Б и
    участвуют в DMA-путях чтения/записи (fs.win при f_mount/FAT, session_file.buf
@@ -727,6 +769,13 @@ static void build_file_header(void)
     vlog_put_u32(&log_file_header[VLOG_SAMPLES_PER_BLOCK_OFF], RING_SAMPLES_PER_BLOCK);
 
     log_file_header[VLOG_SENSOR_CHIP_ID_OFF] = VLOG_SENSOR_CHIP_ID;
+
+    /* reserved2[0..4] (этап M3, Docs/04 §2): ОБА поля обязаны быть записаны
+       ДО hdr_crc32 — они входят в покрытие 0x00..0x3B. g_measured_odr_mhz
+       заполняется калибровкой BOOT (boot_measure_odr_mhz()), которая выполняется
+       РАНЬШЕ этого вызова; 0 = «не измерено» (обратная совместимость). */
+    vlog_put_u32(&log_file_header[VLOG_MEASURED_ODR_MHZ_OFF], g_measured_odr_mhz);
+    log_file_header[VLOG_RESET_CAUSE_OFF] = g_reset_cause_mask;
 
     vlog_put_u32(&log_file_header[VLOG_HDR_CRC_OFF],
                  crc32_update(0xFFFFFFFFu, log_file_header, VLOG_HDR_CRC_COVER) ^ 0xFFFFFFFFu);
@@ -1610,6 +1659,186 @@ static void tim2_10ms_init(void)
     HAL_NVIC_EnableIRQ(TIM2_IRQn);
 }
 
+/* --- причина последнего сброса (этап M3, Docs/06 §4, Docs/04 §2 0x24) ---
+   RCC->CSR читается ОДНИМ из первых действий BOOT и сразу гасится RMVF
+   (__HAL_RCC_CLEAR_RESET_FLAGS()), иначе флаг «висел» бы до следующего
+   перезапуска питания и каждый лог показывал бы одну и ту же причину.
+   Смысл: молчаливые сбросы по IWDG и провалы BOR становятся наблюдаемыми —
+   строкой в UART и байтом reset_cause_last в заголовке следующей сессии. */
+static void boot_report_reset_cause(void)
+{
+    uint32_t csr = RCC->CSR;
+    uint8_t mask = 0u;
+
+    if ((csr & RCC_CSR_IWDGRSTF) != 0u) {
+        mask |= RST_CAUSE_IWDG;
+    }
+    if ((csr & RCC_CSR_WWDGRSTF) != 0u) {
+        mask |= RST_CAUSE_WWDG;
+    }
+    if ((csr & RCC_CSR_SFTRSTF) != 0u) {
+        mask |= RST_CAUSE_SFTR;
+    }
+    if ((csr & RCC_CSR_PINRSTF) != 0u) {
+        mask |= RST_CAUSE_PIN;
+    }
+    if ((csr & RCC_CSR_PORRSTF) != 0u) {
+        mask |= RST_CAUSE_POR;
+    }
+    if ((csr & RCC_CSR_BORRSTF) != 0u) {
+        mask |= RST_CAUSE_BOR;
+    }
+
+    g_reset_cause_mask = mask;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+
+    bsp_uart_printf("[BOOT] Reset cause: 0x%02X (%s%s%s%s%s%s), CSR = 0x%08X\r\n",
+                    (unsigned int)mask,
+                    ((mask & RST_CAUSE_IWDG) != 0u) ? " IWDG" : "",
+                    ((mask & RST_CAUSE_WWDG) != 0u) ? " WWDG" : "",
+                    ((mask & RST_CAUSE_SFTR) != 0u) ? " SFTR" : "",
+                    ((mask & RST_CAUSE_PIN) != 0u) ? " PIN" : "",
+                    ((mask & RST_CAUSE_POR) != 0u) ? " POR" : "",
+                    ((mask & RST_CAUSE_BOR) != 0u) ? " BOR" : "",
+                    (unsigned int)csr);
+
+    /* Отдельное предупреждение на два «тихих» случая: прибор сам решил, что
+       завис (IWDG), либо питание провалилось ниже бор-порога (BOR). Оба
+       иначе выглядят как обычное включение. */
+    if ((mask & (RST_CAUSE_IWDG | RST_CAUSE_BOR)) != 0u) {
+        bsp_uart_printf("[BOOT] WARN: unattended reset (IWDG/BOR) -> reset_cause 0x%02X in VLOG header\r\n",
+                        (unsigned int)mask);
+    }
+}
+
+/* --- калибровка фактического ODR по TIM2 (этап M3, Docs/04 §2 0x20..0x23,
+   Docs/05 §2.1) ---
+   TIM2 считает от 84 МГц / (PSC 83 + 1) = 1 МГц (Docs/01 §3, находка B12),
+   т.е. TIM2->CNT — кристалльные микросекунды, но 16-битный счётчик с обёртыванием
+   каждые ARR + 1 = 10000 отсчётов (10 мс). Обёртки считаются сравнением соседних
+   снимков CNT: главный цикл опрашивает счётчик в разы чаще оборота (10 мс),
+   пропустить обёртку нечем. Считаются СЭМПЛЫ СЕТКИ ODR кольца
+   (ring_producer_grid(): +1 за принятый сэмпл и +1 за каждую учтённую потерю,
+   Docs/04 §3) — именно сетка отвечает на вопрос «сколько датчик должен был
+   выдать», поэтому пропуски окна не искажают оценку.
+   Зачем: bench-тест LOG_0001.BIN (SDloggerV3_1 / прежние сборки) показал, что
+   внутренний RC-генератор BMI160 уходит на 1..2 % (150 Гц -> 153,1 Гц,
+   236 Гц -> 233,0 Гц). Номинал 1600 Гц в заголовке без замера вносит ту же
+   ошибку в частоту пиков БПФ (Docs/04 §4 п.3). */
+#define ODR_CAL_MIN_SAMPLES 1600u   /* окно >= 1600 сэмплов сетки (~1 с при 1600 Гц) */
+#define ODR_CAL_TIMEOUT_MS 2500u    /* внешний предел всего замера (Docs/05 §2.3) */
+#define ODR_CAL_SETTLE_MS 250u      /* отброс установления: первый drain переполненного FIFO */
+#define ODR_CAL_MIN_MHZ 500000u     /* правдоподобие результата, 500.000 Гц (Docs/04 §2) */
+#define ODR_CAL_MAX_MHZ 4000000u    /* правдоподобие результата, 4000.000 Гц (Docs/04 §2) */
+#define TIM2_CNT_WRAP (TIM2_ARR_VALUE + 1u) /* 10000 отсчётов = 10 мс при 1 МГц */
+
+/**
+ * Измерить фактический ODR датчика окном >= ODR_CAL_MIN_SAMPLES сэмплов сетки.
+ * Возврат: миллигерц либо 0 («не измерено»: таймаут окна, нет ни одного сэмпла,
+ * нулевая длительность окна или неправдоподобное число). *samples_out / *us_out
+ * заполняются всегда — печать обязана показывать наблюдаемое, а не ноль
+ * (Docs/06 §3.1). Вызывается ТОЛЬКО из BOOT после запуска производителя и
+ * после bsp_iwdg_init(): цикл ждёт прерываний через __WFI() и кормит IWDG.
+ */
+static uint32_t boot_measure_odr_mhz(uint32_t *samples_out, uint32_t *us_out)
+{
+    uint32_t last_cnt = TIM2->CNT;
+    uint32_t elapsed_us = 0u;
+    uint32_t start_ms = HAL_GetTick();
+    uint32_t t0_us = 0u;
+    uint32_t s0 = 0u;
+    uint32_t s1 = 0u;
+    uint32_t window_us;
+    uint32_t samples;
+    uint64_t mhz;
+
+    for (;;) {
+        uint32_t cnt = TIM2->CNT;
+
+        /* микросекунды с учётом обёртывания 16-битного CNT (10 мс) */
+        if (cnt >= last_cnt) {
+            elapsed_us += cnt - last_cnt;
+        } else {
+            elapsed_us += TIM2_CNT_WRAP - last_cnt + cnt;
+        }
+        last_cnt = cnt;
+
+        bsp_iwdg_feed();
+
+        s1 = ring_producer_grid();
+
+        if (s0 == 0u) {
+            /* фаза 1: дождаться первого сэмпла (производитель обязан работать);
+               фаза 2: отбросить установление — первые вычитки сливают FIFO,
+               переполненный пока SPI1-путь не был поднят */
+            if (s1 != 0u && (HAL_GetTick() - start_ms) >= ODR_CAL_SETTLE_MS) {
+                s0 = s1;
+                t0_us = elapsed_us;
+            }
+        } else if ((s1 - s0) >= ODR_CAL_MIN_SAMPLES) {
+            break;
+        }
+
+        if ((HAL_GetTick() - start_ms) >= ODR_CAL_TIMEOUT_MS) {
+            *samples_out = (s0 != 0u) ? (s1 - s0) : 0u;
+            *us_out = (s0 != 0u) ? (elapsed_us - t0_us) : 0u;
+            return 0u;
+        }
+
+        /* Ожидание — сон, не кручение CPU: будят TIM2 (10 мс), EXTI9_5 (5 мс),
+           DMA2 Stream0 и SysTick (1 мс). Прерывания включены, поэтому флаг,
+           вставший после чтения колец, не теряется: pending-прерывание
+           обслуживается и WFI выходит немедленно */
+        __WFI();
+    }
+
+    samples = s1 - s0;
+    window_us = elapsed_us - t0_us;
+
+    *samples_out = samples;
+    *us_out = window_us;
+
+    if (window_us == 0u) {
+        return 0u;
+    }
+
+    /* миллигерц: samples / window_us * 1e6 Гц = samples * 1e9 / window_us */
+    mhz = ((uint64_t)samples * 1000000000ULL) / (uint64_t)window_us;
+
+    if (mhz < (uint64_t)ODR_CAL_MIN_MHZ || mhz > (uint64_t)ODR_CAL_MAX_MHZ) {
+        return 0u;
+    }
+
+    return (uint32_t)mhz;
+}
+
+/**
+ * Сон главного цикла (этап M3, Docs/05 §1): между прерываниями CPU обязан не
+ * крутить цикл, а спать в WFI.
+ *   IDLE / STOPPED — спим всегда: будят SysTick (1 мс, HAL_GetTick), TIM2
+ *   (10 мс), EXTI9_5 (5 мс), DMA2 Stream0/6 и PVD; сердцебиение PB2, антидребезг
+ *   кнопки PC13 (30 мс) и PA8 (20 мс) считаются по HAL_GetTick(), т.е. по
+ *   SysTick — проспать их нечем.
+ *   RECORDING — спим только когда делать нечего: нет готового блока
+ *   (ring_block_ready()) и нет запроса отложенного сброса (g_capture_reset_req).
+ *   Готовый блок публикует ISR сдвигом head (DMA2 Stream0, preempt 5) и он же
+ *   есть причина пробуждения, поэтому флаг не «проспится»: прерывание, вставшее
+ *   после проверки, обработано до входа в сон либо разбудит WFI немедленно.
+ *   Кормёжка IWDG от этого не зависит: в RECORDING она привязана к сдвигу tail
+ *   (Docs/05 §2.3, находка A9), а порог зависания 4.0 с проверяется каждым
+ *   проходом цикла, который SysTick гарантирует не реже 1 мс.
+ */
+static void main_sleep_wait(void)
+{
+    if (g_state == STATE_RECORDING) {
+        if (ring_block_ready() || g_capture_reset_req) {
+            return;
+        }
+    }
+
+    __WFI();
+}
+
 /* Норматив паузы после Flush FIFO при сбросе (Docs/02 §4 «Сброс при сбое
    SPI/DMA»): 20 мс. HAL_Delay доступен только здесь, в main — в ISR
    производителя он запрещён (Docs/02 §4 «Ограничение контекста ISR»). */
@@ -1755,6 +1984,13 @@ int main(void)
 
     bsp_uart_printf("[BOOT] System started\r\n");
 
+    /* Причина последнего сброса — самое первое диагностическое действие после
+       включённого UART (этап M3, Docs/06 §4): флаги RCC->CSR читаются и гасятся
+       до того, как любой новый сброс (IWDG-лестница BOOT, сбой карты) начнёт
+       копить свои. Иначе молчаливый IWDG/BOR-сброс прошлой сессии вообще не
+       был бы виден (Docs/04 §2 0x24). */
+    boot_report_reset_cause();
+
     if (!drv_bmi160_spi_init()) {
         bsp_uart_printf("[BOOT] ERR: SPI1 init failed\r\n");
         fault_blink_code1();
@@ -1811,6 +2047,42 @@ int main(void)
     if (!bsp_iwdg_ready()) {
         bsp_uart_printf("[BOOT] WARN: IWDG init failed\r\n");
     }
+
+    /* --- калибровка фактического ODR по TIM2 (этап M3, Docs/04 §2 0x20..0x23) ---
+       Исполняется ЗДЕСЬ, а не в конце BOOT: производитель уже жив (шаг 5:
+       DMA2 Stream0/3 + EXTI9_5 + TIM2), FIFO датчика сконфигурирован и слит
+       (шаг 4), а IWDG только что запущен — окно до 2.5 с кормится изнутри
+       цикла (Docs/05 §2.3). build_file_header() вызывается ниже, после замера,
+       поэтому measured_odr_mhz успевает попасть в заголовок ДО hdr_crc32. */
+    {
+        uint32_t cal_samples = 0u;
+        uint32_t cal_us = 0u;
+        uint32_t mhz = boot_measure_odr_mhz(&cal_samples, &cal_us);
+
+        g_measured_odr_mhz = mhz;
+
+        if (mhz == 0u) {
+            /* Отказ не молчит: в заголовок идёт 0 = «не измерено», парсер
+               (Docs/04 §4) печатает, что анализ идёт по номиналу */
+            bsp_uart_printf("[BOOT] WARN: ODR not measured (samples = %u, window = %u us) -> header 0\r\n",
+                            (unsigned int)cal_samples, (unsigned int)cal_us);
+        } else {
+            /* %u, не %lu: uart_fmt() модификаторы длины не поддерживает
+               (находка A38). Целое и милли — два отдельных %u */
+            bsp_uart_printf("[BOOT] Measured ODR: %u.%03u Hz (nom %u Hz, %u samples / %u us)\r\n",
+                            (unsigned int)(mhz / 1000u), (unsigned int)(mhz % 1000u),
+                            (unsigned int)VLOG_SAMPLE_RATE_HZ,
+                            (unsigned int)cal_samples, (unsigned int)cal_us);
+        }
+    }
+
+    /* Кольцо после окна чистится: в IDLE захват продолжается, и оставшиеся
+       1..2 блока BOOT-окна только зациклили бы переполнение. Сброс под
+       __disable_irq() — тот же порядок, что у start_recording() */
+    __disable_irq();
+    ring_init();
+    __enable_irq();
+    boot_led_pulse(); /* шаг 5b: ODR откалиброван (Docs/06 §1) */
 
     /* SDIO + DMA2 Stream6/CH4 (Docs/03 §1-2), код 2 при любой проблеме с
        картой (Docs/06 §3): bsp_sdio_init() первым делом читает PA8 и
@@ -2206,5 +2478,13 @@ int main(void)
         } else {
             bsp_iwdg_feed();
         }
+
+        /* Низкое энергопотребление между прерываниями (этап M3, Docs/05 §1):
+           IDLE/STOPPED спят всегда, RECORDING — только когда нет готового блока
+           и нет запроса отложенного сброса. Решение принимается ПОСЛЕ
+           обслуживания всех флагов этого прохода (кнопка PC13, Card Detect PA8,
+           ring_block_ready(), g_capture_reset_req, мониторинг VDD), поэтому
+           проспать готовую работу нечем (см. main_sleep_wait()). */
+        main_sleep_wait();
     }
 }
