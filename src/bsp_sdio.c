@@ -131,6 +131,42 @@ static bool g_sdio_ready;
 static bool g_sdio_msp_error;
 static volatile bool g_sdio_xfer_done;
 static volatile bool g_sdio_xfer_error;
+/* PA8 (Card Detect) настроен ровно один раз: главный цикл опрашивает пин
+   начиная с IDLE (Docs/05 §1, этап D1.6) и обязан видеть вход с pull-up
+   независимо от того, сколько раз прошла bsp_sdio_reinit() */
+static bool g_cd_configured;
+
+/**
+ * PA8 Card Detect: вход с обязательным GPIO_PULLUP (Docs/01 §2).
+ * Идемпотентен: повторный вызов ничего не переписывает. Вызывается из
+ * bsp_sdio_init() (до любой работы с SDIO) и из bsp_sdio_card_present()
+ * (гарантия, что пин настроен до первого чтения главным циклом).
+ */
+static void sdio_card_detect_init(void)
+{
+    GPIO_InitTypeDef cd = {0};
+
+    if (g_cd_configured) {
+        return;
+    }
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    cd.Pin = SDIO_CD_PIN;
+    cd.Mode = GPIO_MODE_INPUT;
+    cd.Pull = GPIO_PULLUP;
+    cd.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(SDIO_CD_PORT, &cd);
+
+    g_cd_configured = true;
+}
+
+bool bsp_sdio_card_present(void)
+{
+    sdio_card_detect_init();
+
+    return HAL_GPIO_ReadPin(SDIO_CD_PORT, SDIO_CD_PIN) == GPIO_PIN_SET;
+}
 
 void HAL_SD_MspInit(SD_HandleTypeDef *hsd)
 {
@@ -267,7 +303,6 @@ void HAL_SD_AbortCallback(SD_HandleTypeDef *hsd)
 
 bool bsp_sdio_init(void)
 {
-    GPIO_InitTypeDef cd = {0};
     HAL_StatusTypeDef status;
     bool card_present;
 
@@ -282,15 +317,9 @@ bool bsp_sdio_init(void)
        и мы не прогоняем зря всю лесенку CMD0/CMD8/ACMD41/CMD2/CMD3/CMD9/CMD10/
        CMD7 со всеми её таймаутами на пустом слоте.
        HAL_SD_MspDeInit() снимает только GPIOC/GPIOD, поэтому PA8 остаётся
-       настроенным между bsp_sdio_reinit() заходами и его не деинициализируем. */
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-
-    cd.Pin = SDIO_CD_PIN;
-    cd.Mode = GPIO_MODE_INPUT;
-    cd.Pull = GPIO_PULLUP;
-    cd.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(SDIO_CD_PORT, &cd);
-
+       настроенным между bsp_sdio_reinit() заходами (guard g_cd_configured),
+       а главный цикл опрашивает его тем же bsp_sdio_card_present() (D1.6). */
+    sdio_card_detect_init();
     card_present = (HAL_GPIO_ReadPin(SDIO_CD_PORT, SDIO_CD_PIN) == GPIO_PIN_SET);
 
     /* Уровень PA8 печатается первым: это единственный способ отличить
@@ -630,7 +659,9 @@ bool bsp_sdio_abort_recover(void)
  * Круг MspDeInit -> MspInit восстанавливает GPIOC/GPIOD, DMA2 Stream6/CH4 и
  * оба NVIC. PA8 (Card Detect) в HAL_SD_MspDeInit() НЕ снимается: тот деинит
  * трогает только GPIOC/GPIOD, поэтому пин детекта карты переживает reinit без
- * повторной настройки.
+ * повторной настройки, а bsp_sdio_init() внутри reinit проходит через
+ * идемпотентный sdio_card_detect_init() (guard g_cd_configured). Главный цикл
+ * опрашивает тот же пин через bsp_sdio_card_present() (Docs/05 §1, этап D1.6).
  */
 void bsp_sdio_reinit(void)
 {

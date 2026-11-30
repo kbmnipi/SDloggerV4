@@ -1,6 +1,8 @@
 /**
- * main.c — этап M1, настольная проверка платы: тактирование 84 МГц + BMI160 +
- * SPI1 DMA захват + SDIO/FatFs + тестовая запись одного блока 4096 байт.
+ * main.c — этап M2 + D1.6: тактирование 84 МГц + BMI160 + SPI1 DMA захват +
+ * SDIO/FatFs + машина состояний + потребитель VLOG + живой опрос Card Detect
+ * PA8. Настольного тестового файла TEST.BIN и вспышек «успех» БОЛЬШЕ НЕТ
+ * (Docs/06 §1.1, этап D1.6): успех BOOT — только строка в UART1.
  *
  * Порядок инициализации (порядок фиксирован аудитом M0):
  *   1)  bsp_meminit()              — обнуление CCM (секция .ccmram — NOLOAD)
@@ -31,13 +33,20 @@
  *   17) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
  *   18) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
  *
- * Настольный тест (TEST.BIN — НЕ файл сессии, контейнер VLOG на него не
- * распространяется): TEST.BIN открывается на
- * FA_CREATE_ALWAYS|FA_WRITE, в него пишется ОДИН блок 4096 байт из D1 SRAM
- * (16 байт заголовка заполнены 0xAA, далее сквозной счётчик), далее f_sync +
- * f_close, 4 быстрые вспышки PB2. После теста — переход в IDLE (см. машину
- * состояний ниже), а цикл захвата датчика работает во всех состояниях
- * (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
+ *   18) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
+ *   19) fs.csize >= 8              — обязательная пост-монтировочная проверка
+ *                                    кластера (>= 4096 Б, Docs/03 §2.1,
+ *                                    Docs/06 §2 п.2) -> код 2 при провале
+ *
+ * BOOT (Docs/06 §1 «идёт самодиагностика», §1.1, этап D1.6): единственный
+ * легальный рисунок BOOT — PB2 100 мс горит / 200 мс пауза (boot_led_pulse())
+ * на каждом шаге самодиагностики. Настольный TEST.BIN (один блок 4096 Б из
+ * D1 SRAM, FA_CREATE_ALWAYS) и вспышки 3 («карта смонтирована») / 4
+ * («тест записи пройден») УДАЛЕНЫ: служебные рисунки запрещены, а 3 и 4
+ * вспышки неотличимы от кодов ошибки 3 и 4 (Docs/06 §1.1, находки A21, B11);
+ * успех BOOT — только строка в UART1 (Docs/06 §4). После BOOT — переход в
+ * IDLE (см. машину состояний ниже), а цикл захвата датчика работает во всех
+ * состояниях (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
  *   INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(spi_rx_buf):
  *   Quiesce -> FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX;
  *   разбор фреймов и складывание в кольцо — В прерывании завершения DMA
@@ -71,23 +80,40 @@
  * (Docs/05 §2.3, Docs/06 §3.1); время обслуживания блока измеряется и
  * печатается (Docs/03 §2.4 — закрывает открытый пункт приёмки M1: лог пауз
  * CMD13).
- * Ещё НЕ делаются (следующие шаги): извлечение карты в середине записи
- * (PA8, антидребезг 20 мс) -> seal + STOPPED/ERROR — D1.6, удаление настольного
- * TEST.BIN и вспышек «успех» — D1.6, флаги SENSOR_OVR/VDD_LOW и реальная
- * temp_i8 (Docs/04 §3.1, §3).
+ * D1.6 закрыт живой контроль карты (Docs/05 §1, Docs/06 §3 код 2): PA8
+ * опрашивается каждым проходом главного цикла антидребезгом 20 мс
+ * (card_detect_update(), src/bsp_sdio.c -> bsp_sdio_card_present()).
+ *   RECORDING: подтверждённое извлечение карты -> ring_seal_partial() (бит
+ *   PARTIAL) -> f_sync + f_close (ЛЕСТНИЦА L1 НЕ запускается: карта уже не
+ *   отвечает, повтор лишь съедает бюджет Docs/03 §2.4) -> строка причины ->
+ *   код 2. Повторная вставка автоматического продолжения не даёт (Docs/05 §1).
+ *   IDLE: подтверждённого старта нет — без карты сессия кнопкой PC13 НЕ
+ *   начинается, причина в UART ([IDLE] ERR: no card (PA8=0)), прибор остаётся
+ *   в IDLE. Так выбрано сознательно: Docs/06 §3 относит код 2 к BOOT и к
+ *   середине RECORDING, а вечное мигание в IDLE лишило бы прибор возможности
+ *   продолжить запись после возврата карты без перезапуска.
+ *   STOPPED: файл уже закрыт, ничего не теряется — возврат в IDLE разрешён,
+ *   а старт следующей сессии блокирует тот же gate.
+ * Ещё НЕ делаются (следующие шаги): флаги SENSOR_OVR/VDD_LOW и реальная
+ * temp_i8 (Docs/04 §3.1, §3) — D1.2/M2.
  *
  * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
- *   BOOT      — самодиагностика и настольный тест пути записи, ниже;
- *               в конце BOOT: build_file_header() + button_init() -> IDLE.
+ *   BOOT      — самодиагностика (PB2 100 мс горит / 200 мс пауза на каждом
+ *               шаге, boot_led_pulse()); PA8, SDIO, f_mount и fs.csize >= 8
+ *               проверены; успех — только UART. В конце BOOT:
+ *               build_file_header() + button_init() -> IDLE.
  *   IDLE      — PB2 вспышка 50 мс раз в 2.5 с; на SD не пишем; захват датчика
  *               продолжается (FIFO вычитается, чтобы датчик не переполнялся),
  *               данные в кольце просто выбрасываются: ring_init() при старте.
+ *               Без карты (PA8 == LOW, 20 мс) нажатие PC13 сессию НЕ открывает.
  *   RECORDING — нажатие PC13 открыло новый LOG_%04u.BIN, заголовок VLOG
  *               записан и f_sync-нут, block_seq = 0, sample_index = 0;
  *               потребитель пишет блоки; PB2 покоится ВЫКЛЮЧЕН и вспыхивает
  *               5 мс на каждый подтверждённый картой блок (решение владельца —
  *               отменило прежнюю норму «LED выключен в RECORDING», Docs/06 §1);
- *               нажатие PC13 -> stop_recording().
+ *               нажатие PC13 -> stop_recording();
+ *               извлечение карты (PA8 == LOW, 20 мс) -> seal + f_sync +
+ *               f_close -> ERROR код 2.
  *   STOPPED   — ring_seal_partial() (бит PARTIAL), остаток кольца дописан,
  *               f_sync + f_close; PB2 горит ПОСТОЯННО; нажатие PC13 -> IDLE
  *               (следующее нажатие начнёт новую сессию с новым именем файла).
@@ -97,15 +123,19 @@
  * Индикация (Docs/06_error.md):
  *   код 1 (1 вспышка/3 с) -> нет ответа от акселерометра либо сбой SPI1/DMA2
  *                             на этапе инициализации (BOOT)
- *   код 2 (2 вспышки/3 с) -> сбой BOOT по карте: SDIO не поднялся либо f_mount
- *                             с ошибкой (Docs/06 §2 п.2, §3)
+ *   код 2 (2 вспышки/3 с) -> сбой по карте (Docs/06 §2 п.2, §3): на BOOT —
+ *                             PA8 == LOW, SDIO не поднялся, f_mount с ошибкой
+ *                             либо fs.csize < 8; в середине RECORDING — карта
+ *                             вынута (PA8 == LOW, антидребезг 20 мс) после
+ *                             seal + f_sync + f_close
  *   код 4 (4 вспышки/3 с) -> сбой записи во время работы: f_write, f_sync или
  *                             f_close вернули ошибку (Docs/06 §3, код 4)
- *   штатные рисунки IDLE/RECORDING/STOPPED — см. машину состояний выше;
+ *   штатные рисунки BOOT/IDLE/RECORDING/STOPPED — см. машину состояний выше;
  *   служебный рисунок «PB2 переключается на каждый принятый DMA-пакет» УБРАН:
  *   он ломал сердцебиение IDLE, постоянный свет STOPPED и смысл вспышки на
  *   блок в RECORDING (Docs/06 §1.1). Вспышки «карта смонтирована» (3) и
- *   «тест записи пройден» (4) остались как настольные до этапа D1.6.
+ *   «тест записи пройден» (4) УДАЛЕНЫ на этапе D1.6: они были неотличимы от
+ *   кодов 3 и 4, успех подтверждается только строкой в UART1.
  *
  * Сбой вычитки в рабочем цикле (аудит M1, BUG-5) НЕ переводит сессию в код 1:
  * транзакция потеряна локально, FIFO датчика на месте. Такой случай поднимает
@@ -163,25 +193,27 @@ typedef enum {
    отменило норму «полностью выключен»: вспышка = признак живого потока) */
 #define RECORD_LED_FLASH_MS 5u
 
-/* Быстрые вспышки подтверждения: карта смонтирована / тест записи пройден */
-#define MOUNT_OK_FLASHES 3u
-#define TEST_OK_FLASHES 4u
-#define OK_FLASH_MS 100u
+/* Рисунок BOOT «идёт самодиагностика» (Docs/06 §1, Docs/05 §1 находка A21):
+   PB2 100 мс горит / 200 мс пауза на каждом шаге самодиагностики. Других
+   рисунков BOOT нет: вспышки «успех» (3 и 4) удалены на этапе D1.6 вместе с
+   настольным TEST.BIN — они были неотличимы от кодов 3 и 4 (Docs/06 §1.1) */
+#define BOOT_LED_ON_MS 100u
+#define BOOT_LED_OFF_MS 200u
 
-/* Настольный тест: имя в 8.3 (_USE_LFN = 0 в ffconf.h) и один блок 4096 Б
-   = 8 секторов FatFs за один вызов f_write (Docs/03 §2).
-   TEST.BIN — НЕ файл сессии (Docs/05 §3 M1), поэтому FA_CREATE_ALWAYS здесь
-   допустим как сброс тестового файла. Docs/04 §1.1 запрещает FA_CREATE_ALWAYS
-   для файла сессии (truncate, lib/FatFs/ff.c:3363) и относит правку этой
-   строки к этапу D1.6.
-   TODO (Docs/04 §1.1, Docs/01 §5.2): FA_CREATE_ALWAYS убирается на этапе D1.6. */
-#define TEST_FILE_NAME "TEST.BIN"
-#define TEST_WRITE_BYTES BSP_SDIO_BLOCK_BYTES
+/* Живой опрос Card Detect PA8 (Docs/05 §1, Docs/06 §3 код 2, этап D1.6):
+   уровень считается подтверждённым, когда держится не меньше 20 мс без
+   изменения. Механический концевик слота NC-типа дребезжит ровно на вставке
+   и извлечении. Тот же принцип, что у кнопки PC13 (src/bsp_button.c), но
+   выдержка своя: 20 мс названа Docs, 30 мс кнопки здесь нормативом не
+   является. */
+#define CARD_DETECT_DEBOUNCE_MS 20u
 
-/* 16 байт — размер заголовка блока VLOG (Docs/04 §3): в тесте он заполнен
-   константой, чтобы на PC было видно границу заголовка и сквозного счётчика */
-#define TEST_HEADER_BYTES 16u
-#define TEST_HEADER_FILL 0xAAu
+/* Пост-монтировочная проверка кластера (Docs/03 §2.1, Docs/06 §2 п.2):
+   fs.csize — размер кластера в СЕКТОРАХ (lib/FatFs/ff.h:93), минимум 8 =
+   4096 Б. Меньше — один f_write(buf, 4096) молча режется FatFs на несколько
+   disk_write (lib/FatFs/ff.c:3672-3677) и каждая часть получает собственный
+   бюджет CMD13 (Docs/03 §2.4). Провал — код 2 (Docs/06 §3). */
+#define FS_MIN_CLUSTER_SECTORS 8u
 
 /* Именование файла сессии (Docs/04 §1.1, решение владельца): каждая сессия =
    НОВЫЙ файл LOG_%04u.BIN (8.3, _USE_LFN = 0 в ffconf.h). Первое свободное
@@ -294,10 +326,10 @@ typedef enum {
    Каждый из них обязан попасть в заголовок на своём этапе, а не молчать
    (rules/03-discipline «No silent failures»). */
 
-/* Тестовый блок 4096 байт. f_write -> disk_write -> HAL_SD_WriteBlocks_DMA,
-   поэтому буфер обязан лежать в D1 SRAM и быть выровнен по 4 (Docs/01 §5,
-   Docs/03 §1); проверка буфера в lib/FatFs/diskio.c иначе вернёт RES_PARERR */
-static uint8_t test_block[TEST_WRITE_BYTES] __attribute__((section(".d1ram"), aligned(4)));
+/* Настольный test_block[4096] (запись TEST.BIN) УДАЛЁН на этапе D1.6:
+   тестового файла в прошивке больше нет, настольная проверка пути записи
+   делается реальным файлом сессии (Docs/06 §1.1, Docs/04 §1.1). Это же
+   освободило 4096 Б .d1ram (Docs/01 §5.1). */
 
 /* Буфер заголовка файла VLOG (Docs/04 §2): заполняется и отдаётся в f_write
    ОДИН раз сразу после f_open, поэтому в DMA не участвует сам — но f_write
@@ -306,15 +338,20 @@ static uint8_t test_block[TEST_WRITE_BYTES] __attribute__((section(".d1ram"), al
 static uint8_t log_file_header[VLOG_FILE_HEADER_SIZE] __attribute__((section(".d1ram"), aligned(4)));
 
 /* Контекст тома FatFs: FATFS и FIL содержат по секторному буферу 512 Б и
-   участвуют в DMA-путях чтения/записи (fs.win при f_mount/FAT, test_file.buf
+   участвуют в DMA-путях чтения/записи (fs.win при f_mount/FAT, session_file.buf
    при доменных и недостроенных секторах), поэтому Docs/01 §5 требует их в
-   D1 SRAM ЯВНО. .d1ram вместо прежнего простого static в .bss: физически они
-   и так стояли в D1 (аудит M1, map: fs @0x2000073C), но теперь их размещение
-   покрывается ASSERT линковщика (ld:206-207 ловят выход за D1 на сборке, а не
-  _RES_PARERR в рантайме) и обнулением стартовым циклом _sbss.._ebss
-   (_ebss = _ed1ram, тот же растянутый диапазон). */
+   D1 SRAM ЯВНО. FIL переименован из test_file в session_file на этапе D1.6:
+   настольного TEST.BIN больше нет, и этот FIL держит только файл сессии
+    LOG_%04u.BIN. .d1ram вместо прежнего простого static в .bss: физически они
+    и так стояли в D1 (nm по firmware.elf этой сборки: fs @0x2001102C,
+    session_file @0x20010DFC, ring_buf @0x20000DFC, spi_rx_buf @0x2001125C,
+    log_file_header @0x2001135C — Docs/reference/mem_report.txt), но теперь их
+    размещение покрывается ASSERT линковщика (ld:207-208 ловят выход за D1 на
+    сборке, а не _RES_PARERR в рантайме) и обнулением стартовым циклом
+    _sbss.._ebss (_ebss = _ed1ram, тот же растянутый диапазон). */
+
 static FATFS fs __attribute__((section(".d1ram"), aligned(4)));
-static FIL test_file __attribute__((section(".d1ram"), aligned(4)));
+static FIL session_file __attribute__((section(".d1ram"), aligned(4)));
 
 /* Карта занятых имён LOG_%04u.BIN: по одному биту на индекс 1..9999 ->
    10000 бит = 1250 байт .bss (D1 SRAM). Заполняется ОДНИМ проходом каталога
@@ -378,6 +415,23 @@ static uint32_t g_led_off_ms;
 /* Момент начала последней IDLE-вспышки: период 2.5 с (Docs/06 §1) */
 static uint32_t g_idle_blink_ms;
 
+/* --- живой опрос Card Detect PA8 (Docs/05 §1, Docs/06 §3 код 2, этап D1.6) ---
+   Модель состояний та же, что у кнопки PC13 (src/bsp_button.c): сырой уровень
+   пина читается каждым проходом главного цикла; как только уровень держится
+   CARD_DETECT_DEBOUNCE_MS без изменения, он становится устойчивым, и смена
+   устойчивого уровня — одно событие (карта вынута / карта вставлена).
+   Прерываний и HAL_Delay здесь нет: опрос не имеет права удлинить проход
+   цикла или потерять фронты INT1/DMA. */
+typedef enum {
+    CARD_EVT_NONE,     /* устойчивое состояние не менялось */
+    CARD_EVT_REMOVED,  /* PA8 подтверждён LOW >= 20 мс: карта вынута */
+    CARD_EVT_INSERTED  /* PA8 подтверждён HIGH >= 20 мс: карта вставлена */
+} card_event_t;
+
+static bool g_card_present;     /* устойчивое (дебаунсированное) состояние */
+static bool g_card_raw;         /* последний прочитанный уровень PA8 */
+static uint32_t g_card_change_ms; /* момент, когда сырой уровень в последний раз изменился */
+
 /* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
 static uint8_t spi_rx_buf[BSP_CAPTURE_BUF_SIZE] __attribute__((section(".d1ram"), aligned(4)));
@@ -399,8 +453,10 @@ extern uint32_t _eccmram;
  * Код ошибки N вспышками (Docs/06_error.md §3): N вспышек по 200 мс, затем
  * пауза до конца цикла в 3 с. Бесконечно, пока питание не перезапустили.
  *   1 — нет ответа от акселерометра (Docs/06 §3)
- *   2 — проблема с SD-картой на этапе BOOT: SDIO не инициализирован либо
- *       f_mount с ошибкой (Docs/06 §2 п.2, §3)
+ *   2 — проблема с SD-картой: на BOOT — PA8 == LOW, SDIO не инициализирован,
+ *       f_mount с ошибкой либо fs.csize < 8 (Docs/06 §2 п.2, §3); в середине
+ *       RECORDING — карта вынута (PA8 == LOW, антидребезг 20 мс) после
+ *       ring_seal_partial() + f_sync + f_close (Docs/05 §1, этап D1.6)
  *   4 — сбой записи во время работы: f_write / f_sync / f_close (Docs/06 §3)
  */
 static void fault_blink_code(uint32_t flash_count)
@@ -409,8 +465,9 @@ static void fault_blink_code(uint32_t flash_count)
 
     while (1) {
         /* Каждая итерация начинается с кормления: watchdog запущен (IWDG
-           включается до test-записи) или ещё не запущен (feed безвреден) —
-           цикл обязан мигать вечно по Docs/06 §3, а не уходить в reset. */
+           включается до инициализации карты) или ещё не запущен (feed
+           безвреден) — цикл обязан мигать вечно по Docs/06 §3, а не уходить
+           в reset. */
         bsp_iwdg_feed();
 
         for (uint32_t i = 0u; i < flash_count; i++) {
@@ -442,7 +499,8 @@ static void fault_blink_code1(void)
 
 static void fault_blink_code2(void)
 {
-    /* Docs/06_error.md §3: карта не вставлена, SDIO не поднялся или не FAT32 */
+    /* Docs/06 §3: карты нет (PA8 == LOW), SDIO не поднялся, не FAT32,
+       fs.csize < 8 — либо карта вынута в середине RECORDING (Docs/05 §1) */
     fault_blink_code(2u);
 }
 
@@ -513,18 +571,9 @@ static void bsp_meminit(void)
     }
 }
 
-/**
- * Заполнить тестовый блок: первые 16 байт (размер заголовка блока VLOG по
- * Docs/04 §3) константой 0xAA, далее сквозной счётчик по модулю 256. Такая
- * картина на PC сразу показывает: пропущенный сектор (разрыв счёта на 512),
- * сдвиг данных (смещение счёта) и подмену сектора (повтор участка).
- */
-static void fill_test_block(void)
-{
-    for (uint32_t i = 0u; i < TEST_WRITE_BYTES; i++) {
-        test_block[i] = (i < TEST_HEADER_BYTES) ? (uint8_t)TEST_HEADER_FILL : (uint8_t)i;
-    }
-}
+/* fill_test_block() и тестовый паттерн 0xAA/сквозной счётчик УДАЛЕНЫ вместе
+   с TEST.BIN (этап D1.6): контроль пути записи делает файл сессии, его
+   блоки проверяются crc32_payload (Docs/04 §3.2) и PC-скриптом (Docs/04 §4) */
 
 /* --- служебные функции контейнера VLOG (M2, Docs/04 §2..§3) --- */
 
@@ -687,6 +736,58 @@ static void led_apply_state(app_state_t state, uint32_t now)
     led_write(false);
     /* Разница беззнаковая и перенос не важна: (now - (now - CYCLE)) == CYCLE */
     g_idle_blink_ms = (state == STATE_IDLE) ? (now - IDLE_LED_CYCLE_MS) : now;
+}
+
+/**
+ * Рисунок BOOT «идёт самодиагностика» (Docs/06 §1 строка BOOT, Docs/05 §1
+ * находка A21): PB2 100 мс горит / 200 мс пауза. Вызывается на каждом шаге
+ * самодиагностики. BOOT блокирующий по природе и этим ничего не нарушает:
+ * данных и бюджетов реального цикла записи в этот момент ещё нет. Кормление
+ * IWDG стоит с обеих сторон паузы: после bsp_iwdg_init() ни один интервал без
+ * feed() не превышает 200 мс, до bsp_iwdg_init() feed() безвреден
+ * (src/bsp_iwdg.c). Других вспышек BOOT нет: успех — только строка в UART1
+ * (Docs/06 §1.1, §4).
+ */
+static void boot_led_pulse(void)
+{
+    led_write(true);
+    HAL_Delay(BOOT_LED_ON_MS);
+    bsp_iwdg_feed();
+    led_write(false);
+    HAL_Delay(BOOT_LED_OFF_MS);
+    bsp_iwdg_feed();
+}
+
+/**
+ * Живой опрос Card Detect PA8 (Docs/01 §2 «Card Detect», Active HIGH =
+ * вставлена; Docs/05 §1, Docs/06 §3 код 2, этап D1.6). Модель состояний —
+ * как у кнопки PC13 (src/bsp_button.c):
+ *   сырой уровень пина читается каждым проходом главного цикла;
+ *   смена сырого уровня перезапускает отсчёт выдержки (дребезг);
+ *   уровень становится устойчивым, когда не менялся CARD_DETECT_DEBOUNCE_MS
+ *   (20 мс по Docs);
+ *   смена УСТОЙЧИВОГО состояния отдаётся вызывающему ОДНИМ событием, чтобы
+ *   главный цикл не останавливал сессию и не печатал по каждому дребезгу
+ *   концевого выключателя слота.
+ * Здесь нет HAL_Delay и прерываний: проход главного цикла не имеет права
+ * удлинять бюджет обслуживания блока (Docs/03 §2.4) или терять флаги
+ * INT1/DMA. Сам пин (INPUT + PULLUP) настраивает bsp_sdio.c, и его настройка
+ * переживает bsp_sdio_reinit().
+ */
+static card_event_t card_detect_update(uint32_t now)
+{
+    bool raw = bsp_sdio_card_present();
+    card_event_t event = CARD_EVT_NONE;
+
+    if (raw != g_card_raw) {
+        g_card_raw = raw;
+        g_card_change_ms = now;
+    } else if (raw != g_card_present && (now - g_card_change_ms) >= CARD_DETECT_DEBOUNCE_MS) {
+        g_card_present = raw;
+        event = raw ? CARD_EVT_INSERTED : CARD_EVT_REMOVED;
+    }
+
+    return event;
 }
 
 /**
@@ -872,7 +973,7 @@ static write_result_t write_ring_block(void)
     stamp_block_header(block_ptr, g_blocks_written, sample_count, flags);
 
     bsp_iwdg_feed();
-    wr = f_write(&test_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
+    wr = f_write(&session_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
 
     if (wr == FR_OK && bw != (UINT)RING_BLOCK_SIZE) {
         /* Docs/03 §2.5: FR_OK при bw < btw — это НЕ сбой шины. В FatFs R0.12c
@@ -917,7 +1018,7 @@ static write_result_t write_ring_block(void)
        (Docs/05 §2.2). f_sync на каждом блоке запрещён: он убивает скорость. */
     if ((g_blocks_written % RUN_SYNC_BLOCKS_STEP) == 0u) {
         bsp_iwdg_feed();
-        wr = f_sync(&test_file);
+        wr = f_sync(&session_file);
         if (wr != FR_OK) {
             /* Сбой сброса FAT/DIR — ошибка записи (Docs/06 §3 код 4). Данные
                блока на карте, под вопросом только метаданные этого момента.
@@ -996,8 +1097,8 @@ static bool recover_session(void)
     bsp_uart_printf("[L1] recovery: close -> re-init card -> remount -> reopen\r\n");
 
     bsp_iwdg_feed();
-    (void)f_sync(&test_file);
-    (void)f_close(&test_file);
+    (void)f_sync(&session_file);
+    (void)f_close(&session_file);
 
     bsp_iwdg_feed();
     (void)f_mount(NULL, "", 0u);
@@ -1011,20 +1112,20 @@ static bool recover_session(void)
     }
 
     bsp_iwdg_feed();
-    fr = f_open(&test_file, g_log_name, FA_OPEN_EXISTING | FA_WRITE);
+    fr = f_open(&session_file, g_log_name, FA_OPEN_EXISTING | FA_WRITE);
     if (fr != FR_OK) {
         bsp_uart_printf("[L1] ERR: f_open failed (%u)\r\n", (unsigned int)fr);
         return false;
     }
 
-    fr = f_lseek(&test_file, test_file.obj.objsize);
+    fr = f_lseek(&session_file, session_file.obj.objsize);
     if (fr != FR_OK) {
         bsp_uart_printf("[L1] ERR: f_lseek failed (%u)\r\n", (unsigned int)fr);
-        (void)f_close(&test_file);
+        (void)f_close(&session_file);
         return false;
     }
 
-    bsp_uart_printf("[L1] OK: resuming at byte %lu\r\n", (unsigned long)test_file.obj.objsize);
+    bsp_uart_printf("[L1] OK: resuming at byte %lu\r\n", (unsigned long)session_file.obj.objsize);
 
     return true;
 }
@@ -1065,7 +1166,7 @@ static bool start_recording(void)
     g_log_name[0] = '\0';
 
     bsp_iwdg_feed();
-    fr = open_next_log_file(&test_file, g_log_name);
+    fr = open_next_log_file(&session_file, g_log_name);
     if (fr == FR_NO_FILE) {
         /* Docs/06 §3.2: все 9999 имён заняты — сессия не начинается, остаёмся
            в IDLE, отдельного LED-кода нет */
@@ -1081,19 +1182,19 @@ static bool start_recording(void)
        часы CRC-валидных блоков нечитаемы (Docs/04 §4 шаг 1 требует magic).
        Сбой записи/сброса — код 4 (Docs/06 §3), молчать нельзя. */
     bsp_iwdg_feed();
-    fr = f_write(&test_file, log_file_header, (UINT)VLOG_FILE_HEADER_SIZE, &bw);
+    fr = f_write(&session_file, log_file_header, (UINT)VLOG_FILE_HEADER_SIZE, &bw);
     if (fr != FR_OK || bw != (UINT)VLOG_FILE_HEADER_SIZE) {
         bsp_uart_printf("[REC] ERR: file header write failed (%u, bytes=%u)\r\n",
                         (unsigned int)fr, (unsigned int)bw);
-        (void)f_close(&test_file);
+        (void)f_close(&session_file);
         fault_blink_code(4u);
     }
 
     bsp_iwdg_feed();
-    fr = f_sync(&test_file);
+    fr = f_sync(&session_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[REC] ERR: file header sync failed (%u)\r\n", (unsigned int)fr);
-        (void)f_close(&test_file);
+        (void)f_close(&session_file);
         fault_blink_code(4u);
     }
 
@@ -1172,13 +1273,13 @@ static void stop_recording(void)
     }
 
     bsp_iwdg_feed();
-    fr = f_sync(&test_file);
+    fr = f_sync(&session_file);
     if (fr != FR_OK) {
         bsp_uart_printf("[STOP] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
     }
 
     bsp_iwdg_feed();
-    fr = f_close(&test_file);
+    fr = f_close(&session_file);
     if (fr != FR_OK) {
         /* FAT/DIR не дописаны: данные блоков на карте, но размер файла по FAT
            мог не соврать — код 4 по Docs/06 §3 не ставим (лестница D1.4),
@@ -1196,6 +1297,62 @@ static void stop_recording(void)
                     (unsigned int)(g_blocks_written != 0u ? (g_service_total_ms / g_blocks_written)
                                                           : 0u));
     g_log_name[0] = '\0';
+}
+
+/**
+ * Экстренная остановка сессии из-за извлечения карты (Docs/05 §1 «карта
+ * вынута в середине записи», Docs/06 §3 код 2 ветка (б), этап D1.6).
+ * Вызывается только когда card_detect_update() подтвердил PA8 == LOW не менее
+ * CARD_DETECT_DEBOUNCE_MS (20 мс).
+ *
+ * Порядок фиксирован Docs/05 §1: ring_seal_partial() (бит PARTIAL) -> f_sync ->
+ * f_close -> печать наблюдаемой причины -> код 2.
+ *   - лестница L1 (recover_session()) ЗДЕСЬ НЕ ЗАПУСКАЕТСЯ: L1 предназначена
+ *     для сбоя шины ЖИВОЙ карты, а здесь карта физически отсутствует —
+ *     remount + f_open(FA_OPEN_EXISTING) вернули бы FR_NOT_READY/FR_DISK_ERR
+ *     и только съели бы бюджет (Docs/03 §2.4) и время IWDG;
+ *   - f_sync/f_close выполняются штатно, но их код FatFs НЕ трактуется как
+ *     сбой записи (код 4 не ставится): на отсутствующей карте FR_DISK_ERR
+ *     ожидаем, и молчать о нём нельзя — код печатается;
+ *   - зависания нет: каждая операция FatFs ограничена таймаутами diskio.c
+ *     (DISK_XFER_TIMEOUT_MS, DISK_CARD_STATE_MS_PER_BLOCK, DISK_SYNC_TIMEOUT_MS),
+ *     а циклы ожидания кормят IWDG изнутри (Docs/03 §2.4, Docs/05 §2.3);
+ *   - PARTIAL-блок опубликован в кольце, но на карту он попасть уже не может:
+ *     повторная запись на отсутствующую карту не выполняется — это
+ *     документированный итог остановки (Docs/05 §1), он и печатается.
+ * Функция НЕ возвращается: fault_blink_code2() мигает бесконечно и кормит
+ * IWDG изнутри (Docs/06 §3). Повторная вставка карты автоматического
+ * продолжения не даёт (Docs/05 §1) — только перезапуск питания.
+ */
+static void card_removed_halt(void)
+{
+    uint32_t sealed;
+
+    bsp_uart_printf("[RUN] ERR: card removed (PA8=0) -> code 2\r\n");
+
+    bsp_iwdg_feed();
+    if (ring_seal_partial()) {
+        sealed = ring_sealed_samples();
+        bsp_uart_printf("[RUN] seal: PARTIAL block %u samples published, not writable (card gone)\r\n",
+                        (unsigned int)sealed);
+    }
+
+    bsp_iwdg_feed();
+    if (f_sync(&session_file) != FR_OK) {
+        bsp_uart_printf("[RUN] f_sync after card removal: FR_DISK_ERR expected\r\n");
+    }
+
+    bsp_iwdg_feed();
+    if (f_close(&session_file) != FR_OK) {
+        bsp_uart_printf("[RUN] f_close after card removal: FR_DISK_ERR expected\r\n");
+    }
+
+    bsp_uart_printf("[RUN] blocks written = %u, write errors = %u, file = %s\r\n",
+                    (unsigned int)g_blocks_written, (unsigned int)g_write_errors, g_log_name);
+
+    /* Docs/06 §3 код 2: проблема с SD-картой (ветка «карта вынута в середине
+       RECORDING»), а не код 4: записи как таковой не было — карта снята */
+    fault_blink_code2();
 }
 
 /**
@@ -1230,7 +1387,7 @@ int main(void)
 {
     uint8_t chip_id;
     FRESULT fr;
-    UINT bw;
+    card_event_t card_evt;
 
     /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем ТОЛЬКО
        при ИЗМЕНЕНИИ счётчика (стоп флуда [RUN]) и с конкретным кодом сбоя
@@ -1281,6 +1438,7 @@ int main(void)
         bsp_uart_printf("[BOOT] ERR: SPI1 init failed\r\n");
         fault_blink_code1();
     }
+    boot_led_pulse(); /* самодиагностика, шаг 1 (Docs/06 §1) */
 
     chip_id = drv_bmi160_init_sensor();
     bsp_uart_printf("[BOOT] BMI160 CHIP_ID: 0x%02X\r\n", (unsigned int)chip_id);
@@ -1289,6 +1447,7 @@ int main(void)
         bsp_uart_printf("[BOOT] ERR: CHIP_ID != 0xD1\r\n");
         fault_blink_code1();
     }
+    boot_led_pulse(); /* шаг 2: датчик ответил */
 
     ring_init();
 
@@ -1299,12 +1458,14 @@ int main(void)
         bsp_uart_printf("[BOOT] ERR: accel Normal Mode failed\r\n");
         fault_blink_code1();
     }
+    boot_led_pulse(); /* шаг 3: Normal Mode */
 
     /* FIFO: watermark 56 байт, acc+header, FWM -> INT1 (PB5), Flush FIFO */
     if (!drv_bmi160_configure_fifo()) {
         bsp_uart_printf("[BOOT] ERR: FIFO config failed\r\n");
         fault_blink_code1();
     }
+    boot_led_pulse(); /* шаг 4: FIFO + FWM -> INT1 */
 
     bsp_capture_dma_init();  /* DMA2 Stream0/CH3 = SPI1_RX, Stream3/CH3 = SPI1_TX */
     bsp_capture_exti_init(); /* PB5 = EXTI5, нарастающий фронт, NVIC приоритет 6  */
@@ -1314,28 +1475,33 @@ int main(void)
         bsp_uart_printf("[BOOT] ERR: SPI1 DMA/EXTI failed\r\n");
         fault_blink_code1();
     }
+    boot_led_pulse(); /* шаг 5: SPI1 DMA + EXTI */
 
      /* IWDG запускается непосредственно перед самой долгой и рискованной фазой
-       BOOT — инициализацией карты (лесенка CMD0..CMD7 с таймаутами, Docs/03 §2):
-       с этой строки любой зависший этап заканчивается аппаратным сбросом за
-       8.0 с номинально, за наихудшие 5.12 с при быстром LSI (Docs/05 §2.3,
-       аудит M1 W-10, этап D1.1). Сбой init не молчит ([BOOT] WARN +
-       счётчик) и не фатален: самодиагностика Docs/06 §2 покрывает датчик/
-       карту/питание, но не watchdog. После bsp_iwdg_init() feed() обязателен
-       на каждой длинной фазе и внутри каждого цикла ожидания карты
-       (diskio.c/wait_card_transfer, bsp_sdio_wait_transfer — Docs/03 §2.4). */
+        BOOT — инициализацией карты (лесенка CMD0..CMD7 с таймаутами, Docs/03 §2):
+        с этой строки любой зависший этап заканчивается аппаратным сбросом за
+        8.0 с номинально, за наихудшие 5.12 с при быстром LSI (Docs/05 §2.3,
+        аудит M1 W-10, этап D1.1). Сбой init не молчит ([BOOT] WARN +
+        счётчик) и не фатален: самодиагностика Docs/06 §2 покрывает датчик/
+        карту/питание, но не watchdog. После bsp_iwdg_init() feed() обязателен
+        на каждой длинной фазе и внутри каждого цикла ожидания карты
+        (diskio.c/wait_card_transfer, bsp_sdio_wait_transfer — Docs/03 §2.4). */
     bsp_iwdg_init();
     if (!bsp_iwdg_ready()) {
         bsp_uart_printf("[BOOT] WARN: IWDG init failed\r\n");
     }
 
-    /* SDIO 4-bit + DMA2 Stream6/CH4 (Docs/03 §1-2), код 2 при любой проблеме
-       с картой (Docs/06 §3) */
+    /* SDIO + DMA2 Stream6/CH4 (Docs/03 §1-2), код 2 при любой проблеме с
+       картой (Docs/06 §3): bsp_sdio_init() первым делом читает PA8 и
+       отказывает на пустом слоте, не тратя лесенку CMD0..CMD7. С этого же
+       момента тот же пин опрашивается каждым проходом главного цикла
+       (card_detect_update(), Docs/05 §1, этап D1.6) */
     bsp_iwdg_feed();
     if (!bsp_sdio_init()) {
-        bsp_uart_printf("[BOOT] ERR: SDIO init failed\r\n");
+        bsp_uart_printf("[BOOT] ERR: SDIO init failed (PA8/SDIO/HAL)\r\n");
         fault_blink_code2();
     }
+    boot_led_pulse(); /* шаг 6: карта инициализирована */
 
     /* f_mount(&fs, "", 1): третий аргумент 1 = монтировать том сразу, т.е.
        читать MBR/BOOT-сектор прямо здесь. Путь "" = логический диск 0
@@ -1347,75 +1513,32 @@ int main(void)
         fault_blink_code2();
     }
 
-    bsp_uart_printf("[BOOT] SDIO init and Mount OK\r\n");
-
-    /* 3 быстрые вспышки PB2 — карта смонтирована (Docs/06 §2: штатно IDLE
-       мигает раз в 2.5 с, но состояние кнопки PC13 появляется позже) */
-    bsp_iwdg_feed();
-    for (uint32_t i = 0u; i < MOUNT_OK_FLASHES; i++) {
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
-        HAL_Delay(OK_FLASH_MS);
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
-        HAL_Delay(OK_FLASH_MS);
-    }
-
-    /* --- настольный тест пути записи: один блок 4096 байт в TEST.BIN --- */
-    bsp_uart_printf("[BOOT] Writing test file...\r\n");
-
-    fill_test_block();
-
-    /* FA_CREATE_ALWAYS = создать заново (или стереть старый TEST.BIN),
-       FA_WRITE = запись. Имя 8.3 — _USE_LFN = 0 в ffconf.h */
-    bsp_iwdg_feed();
-    fr = f_open(&test_file, TEST_FILE_NAME, FA_CREATE_ALWAYS | FA_WRITE);
-    if (fr != FR_OK) {
-        bsp_uart_printf("[TEST] ERR: f_open failed (%u)\r\n", (unsigned int)fr);
+    /* Обязательная пост-монтировочная проверка кластера (Docs/03 §2.1,
+       Docs/06 §2 п.2): fs.csize — кластер в СЕКТОРАХ (lib/FatFs/ff.h:93),
+       минимум 8 = 4096 Б. При меньшем кластере один f_write(4096) молча
+       режется FatFs на несколько disk_write (lib/FatFs/ff.c:3672-3677) и
+       каждая часть получает свой бюджет CMD13 (Docs/03 §2.4), т.е. легальная
+       пауза карты умножается на число частей. Провал — код 2 (Docs/06 §3) */
+    if (fs.csize < FS_MIN_CLUSTER_SECTORS) {
+        bsp_uart_printf("[BOOT] ERR: cluster too small (csize=%u sectors < %u)\r\n",
+                        (unsigned int)fs.csize, (unsigned int)FS_MIN_CLUSTER_SECTORS);
         fault_blink_code2();
     }
 
-    /* 4096 байт = 8 секторов FatFs за один вызов, т.е. один HAL_SD_WriteBlocks_DMA
-       (Docs/03 §2). Файл начинается с границы кластера (кластер 32 КБ), поэтому
-       FatFs не дробит этот запрос */
-    bw = 0u;
-    bsp_iwdg_feed();
-    fr = f_write(&test_file, test_block, TEST_WRITE_BYTES, &bw);
-    if (fr != FR_OK || bw != (UINT)TEST_WRITE_BYTES) {
-        bsp_uart_printf("[TEST] ERR: f_write failed (%u, bytes=%u)\r\n", (unsigned int)fr,
-                        (unsigned int)bw);
-        /* Сбой записи во время работы — код 4 (Docs/06 §3), а не код 2 */
-        fault_blink_code(4u);
-    }
+    /* Успех BOOT — только строка в UART1 (Docs/06 §1.1, §4): вспышек «карта
+       смонтирована» больше нет */
+    bsp_uart_printf("[BOOT] SD PA8=1, SDIO init + f_mount OK, csize=%u sectors (%lu B/cluster)\r\n",
+                    (unsigned int)fs.csize,
+                    (unsigned long)((uint32_t)fs.csize * 512u));
+    boot_led_pulse(); /* шаг 7: том смонтирован, кластер годен */
 
-    bsp_uart_printf("[TEST] Write successful, bytes written: %u\r\n", (unsigned int)bw);
+    /* --- настольный TEST.BIN (FA_CREATE_ALWAYS, один блок 4096 Б) УДАЛЁН ---
+       (Docs/04 §1.1: FA_CREATE_ALWAYS truncate-ит лог и в прошивке ему не
+       место; Docs/06 §1.1: служебные вспышки «успех» запрещены). Путь записи
+       проверяется файлом сессии: каждый блок несёт crc32_payload
+       (Docs/04 §3.2), заголовок файла — hdr_crc32, а читает результат
+       PC-скрипт (Docs/04 §4). Это же освободило 4096 Б .d1ram (Docs/01 §5.1) */
 
-    /* f_sync — добить данные из окна FatFs на карту, f_close — дописать FAT/DIR.
-       Обе проверяются: молчаливая потеря данных на этом тесте недопустима */
-    bsp_iwdg_feed();
-    fr = f_sync(&test_file);
-    if (fr != FR_OK) {
-        bsp_uart_printf("[TEST] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
-        /* Сбой сброса FAT/DIR на карту — код 4 (Docs/06 §3) */
-        fault_blink_code(4u);
-    }
-
-    bsp_iwdg_feed();
-    fr = f_close(&test_file);
-    if (fr != FR_OK) {
-        bsp_uart_printf("[TEST] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
-        /* Сбой закрытия файла (FAT/DIR не дописаны) — код 4 (Docs/06 §3) */
-        fault_blink_code(4u);
-    }
-
-    bsp_uart_printf("[TEST] File write OK\r\n");
-
-    /* 4 быстрые вспышки PB2 — путь записи пройден полностью */
-    bsp_iwdg_feed();
-    for (uint32_t i = 0u; i < TEST_OK_FLASHES; i++) {
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
-        HAL_Delay(OK_FLASH_MS);
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
-        HAL_Delay(OK_FLASH_MS);
-    }
 
     /* --- конец BOOT: заголовок VLOG готовится один раз, сессия НЕ открыта ---
        build_file_header() заполняет 64 байта структуры (Docs/04 §2) и нули до
@@ -1431,6 +1554,16 @@ int main(void)
     build_file_header();
 
     button_init();
+
+    /* Живой опрос Card Detect PA8 начинается вместе с IDLE (Docs/05 §1,
+       Docs/06 §3 код 2, этап D1.6). Устойчивое состояние инициализируется
+       фактическим уровнем пина, а не предположением: bsp_sdio_init() уже
+       отказал бы по PA8 == LOW (код 2), но антидребезг обязан стартовать с
+       честного снимка, иначе первое же событие читалось бы как дребезг */
+    g_card_present = bsp_sdio_card_present();
+    g_card_raw = g_card_present;
+    g_card_change_ms = HAL_GetTick();
+
     g_state = STATE_IDLE;
     led_apply_state(g_state, HAL_GetTick());
     bsp_uart_printf("[BOOT] IDLE: press PC13 to record\r\n");
@@ -1452,14 +1585,32 @@ int main(void)
        датчика (кольцо 16 слотов = 15 целых блоков = 6.375 с запаса,
        Docs/05 §2.1), поэтому f_write спокойно берёт свой бюджет карты (до
        450 мс на блок, Docs/03 §2.4), а датчик продолжает наполнять кольцо.
-       Кнопка PC13 опрашивается каждый проход: button_pressed() отдаёт одно
-       событие на физическое нажатие, антидребезг 30 мс (src/bsp_button.c).
+        Кнопка PC13 опрашивается каждый проход: button_pressed() отдаёт одно
+        событие на физическое нажатие, антидребезг 30 мс (src/bsp_button.c).
+        Card Detect PA8 опрашивается этим же проходом: card_detect_update(),
+        антидребезг 20 мс, подтверждённое извлечение карты в RECORDING ->
+        seal + f_sync + f_close -> код 2, в IDLE — старт сессии запрещён
+        (Docs/05 §1, Docs/06 §3 код 2, этап D1.6).
+
        Этот цикл так же удерживает весь путь захвата от линкерского
        --gc-sections. */
     while (1) {
         uint32_t now = HAL_GetTick();
         bool pressed = button_pressed();
         bool need_capture;
+
+        /* Живой Card Detect PA8 (Docs/05 §1, Docs/06 §3 код 2, этап D1.6):
+           пин читается каждым проходом цикла антидребезгом 20 мс, событие
+           отдаётся только на смену УСТОЙЧИВОГО состояния. Здесь же, а не в
+           прерывании: EXTI на PA8 не задействован, и обработчик с HAL_Delay
+           был бы запрещён (Docs/05 §2.1). Событие печатается один раз на смену
+           состояния, чтобы не флудить UART дребезгом концевого выключателя. */
+        card_evt = card_detect_update(now);
+        if (card_evt == CARD_EVT_REMOVED && g_state != STATE_RECORDING) {
+            bsp_uart_printf("[RUN] WARN: card removed (PA8=0)\r\n");
+        } else if (card_evt == CARD_EVT_INSERTED) {
+            bsp_uart_printf("[RUN] INFO: card inserted (PA8=1)\r\n");
+        }
 
         /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
            INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий
@@ -1536,9 +1687,18 @@ int main(void)
             led_idle_update(now);
 
             if (pressed) {
-                /* Новый файл + заголовок VLOG (Docs/04 §1.1, §1.2). Отказ —
-                   остаёмся в IDLE, причина в UART (Docs/06 §3.2) */
-                if (start_recording()) {
+                if (!g_card_present) {
+                    /* Gate живой карты (Docs/05 §1, Docs/06 §3, этап D1.6):
+                       PA8 подтверждён LOW >= 20 мс — сессию не открываем.
+                       Выбрано сознательно: остаёмся в IDLE с обычным
+                       сердцебиением, а НЕ уходим в код 2. Docs/06 §3 даёт код 2
+                       для BOOT и для середины RECORDING; вечное мигание в IDLE
+                       лишило бы прибор возможности начать запись после возврата
+                       карты без перезапуска питания. Причина — в UART */
+                    bsp_uart_printf("[IDLE] ERR: no card (PA8=0)\r\n");
+                } else if (start_recording()) {
+                    /* Новый файл + заголовок VLOG (Docs/04 §1.1, §1.2). Отказ —
+                       остаёмся в IDLE, причина в UART (Docs/06 §3.2) */
                     g_state = STATE_RECORDING;
                     led_apply_state(g_state, now);
                     /* Счётчик сброшенных блоков обнулён ring_init() в
@@ -1556,6 +1716,15 @@ int main(void)
 
         case STATE_RECORDING: {
             bool session_end = false;
+
+            /* Живая карта проверена этим же проходом цикла (card_detect_update,
+               антидребезг 20 мс). Подтверждённое извлечение карты — самая
+               срочная вещь в RECORDING: раньше потребителя, раньше L1
+               (Docs/05 §1, Docs/06 §3 код 2, этап D1.6). card_removed_halt()
+               не возвращает управление */
+            if (!g_card_present) {
+                card_removed_halt();
+            }
 
             /* PB2 покоится выключен; вспышку 5 мс ставит write_ring_block()
                на каждый подтверждённый картой блок (Docs/06 §1) */
@@ -1645,6 +1814,10 @@ int main(void)
                снимать. Файл сессии уже закрыт в stop_recording() */
             led_write(true);
 
+            /* Извлечение карты здесь уже неопасно: файл закрыт, терять нечего
+               (сам факт печатается строкой [RUN] WARN: card removed выше).
+               Возврат в IDLE разрешён даже без карты — следующую сессию всё
+               равно не откроет gate в STATE_IDLE (Docs/05 §1, этап D1.6) */
             if (pressed) {
                 /* Возврат в IDLE (Docs/06 §1.2): следующая сессия — следующим
                    нажатием, с новым именем LOG_%04u.BIN */

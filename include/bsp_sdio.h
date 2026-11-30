@@ -41,6 +41,17 @@ bool bsp_sdio_init(void);
 /** true если bsp_sdio_init() уже отработал успешно. */
 bool bsp_sdio_ready(void);
 
+/**
+ * Живой уровень Card Detect PA8 (Docs/01 §2, Docs/05 §1, Docs/06 §3):
+ * true — карта вставлена (PA8 = HIGH), false — вынута (PA8 = LOW).
+ * Пин гарантированно настроен GPIO_MODE_INPUT + GPIO_PULLUP до первого
+ * чтения (собственный guard), повторная настройка не требуется после
+ * bsp_sdio_reinit(): HAL_SD_MspDeInit() снимает только GPIOC/GPIOD.
+ * Антидребезгом этот вызов НЕ занимается — выдержка 20 мс относится к
+ * главному циклу (src/main.c, Docs/05 §1).
+ */
+bool bsp_sdio_card_present(void);
+
 /** Ручка SDIO для FatFs/diskio.c. */
 SD_HandleTypeDef *bsp_sdio_handle(void);
 
