@@ -4,31 +4,35 @@
  *
  * Порядок инициализации (порядок фиксирован аудитом M0):
  *   1)  bsp_meminit()              — обнуление CCM (секция .ccmram — NOLOAD)
- *   2)  HAL_Init()                 — SysTick, приоритет grouped, NVIC
- *   3)  led_init()                 — PB2 ДО тактирования: при сбое HSE/PLL код 1
+ *   2)  crc32_init()               — таблица CRC32 в CCM сразу после обнуления
+ *                                    (Docs/04 §3.2, этап D1.5; NOLOAD — значения
+ *                                    из flash не подтягиваются)
+ *   3)  HAL_Init()                 — SysTick, приоритет grouped, NVIC
+ *   4)  led_init()                 — PB2 ДО тактирования: при сбое HSE/PLL код 1
  *                                    должен мигать уже настроенным выходом
- *   4)  system_clock_84mhz_hse()   — любой сбой -> fault_blink_code1()
- *   5)  bsp_uart_init()            — отладочный лог UART1 PA9/PA10 (Docs/06 §4),
+ *   5)  system_clock_84mhz_hse()   — любой сбой -> fault_blink_code1()
+ *   6)  bsp_uart_init()            — отладочный лог UART1 PA9/PA10 (Docs/06 §4),
  *                                    строго после тактирования: BRR считается
  *                                    от APB2 = 84 МГц
- *   6)  drv_bmi160_spi_init()      — false -> fault_blink_code1()
- *   7)  drv_bmi160_init_sensor()   — CHIP_ID != 0xD1 -> fault_blink_code1()
- *   8)  ring_init()                — кольцо 16 x 4096 байт в D1 SRAM
- *   9)  drv_bmi160_start_accel()   — Normal Mode + 1600 Гц / OSR2 / +/-16 g
- *   10) drv_bmi160_configure_fifo()— FIFO watermark 56 Б, FWM -> INT1 (Docs/02 §3)
- *   11) bsp_capture_dma_init()     — DMA2 Stream0/CH3 RX + Stream3/CH3 TX (Docs/03 §1)
- *   12) bsp_capture_exti_init()    — PB5 EXTI, приоритет 6
- *   13) tim2_10ms_init()           — TIM2 флаг страховочного опроса каждые 10 мс
+ *   7)  drv_bmi160_spi_init()      — false -> fault_blink_code1()
+ *   8)  drv_bmi160_init_sensor()   — CHIP_ID != 0xD1 -> fault_blink_code1()
+ *   9)  ring_init()                — кольцо 16 x 4096 байт в D1 SRAM
+ *   10) drv_bmi160_start_accel()   — Normal Mode + 1600 Гц / OSR2 / +/-16 g
+ *   11) drv_bmi160_configure_fifo()— FIFO watermark 56 Б, FWM -> INT1 (Docs/02 §3)
+ *   12) bsp_capture_dma_init()     — DMA2 Stream0/CH3 RX + Stream3/CH3 TX (Docs/03 §1)
+ *   13) bsp_capture_exti_init()    — PB5 EXTI, приоритет 6
+ *   14) tim2_10ms_init()           — TIM2 флаг страховочного опроса каждые 10 мс
  *                                    (Docs/01 §3, Docs/02 §4 "страховка")
- *   14) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
- *   15) bsp_iwdg_init()            — IWDG 8.0 с номинально (PSC 64 + RLR 4000),
+ *   15) bsp_capture_error_count()  — любой сбой DMA/EXTI -> fault_blink_code1()
+ *   16) bsp_iwdg_init()            — IWDG 8.0 с номинально (PSC 64 + RLR 4000),
  *                                    наихудший 5.12 с при быстром LSI (Docs/05 §2.3,
  *                                    аудит W-10, этап D1.1);
  *                                    сбой init — [BOOT] WARN, не фатален и не молчалив
- *   16) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
- *   17) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
+ *   17) bsp_sdio_init()            — SDIO 4-bit 24 МГц + DMA2 Stream6/CH4 -> код 2
+ *   18) f_mount(&fs, "", 1)        — монтирование FAT32 -> код 2 при ошибке
  *
- * Настольный тест (контейнер VLOG пока НЕ делается): TEST.BIN открывается на
+ * Настольный тест (TEST.BIN — НЕ файл сессии, контейнер VLOG на него не
+ * распространяется): TEST.BIN открывается на
  * FA_CREATE_ALWAYS|FA_WRITE, в него пишется ОДИН блок 4096 байт из D1 SRAM
  * (16 байт заголовка заполнены 0xAA, далее сквозной счётчик), далее f_sync +
  * f_close, 4 быстрые вспышки PB2. После теста запускается цикл захвата
@@ -50,10 +54,13 @@
  * подтверждение картой (FR_OK и bw == 4096) -> ring_advance_tail(); сбой
  * записи tail НЕ двигает (блок остаётся READY и переписывается), f_sync раз в
  * RUN_SYNC_BLOCKS_STEP блоков, UART-отчёт раз в RUN_LOG_BLOCKS_STEP блоков.
- * Ещё НЕ делаются (следующий шаг): заголовок файла VLOG (первые 4096 Б + f_sync
- * сразу после f_open, Docs/04 §1.2), block_seq/CRC32 в 16-байтном заголовке
- * блока (Docs/04 §3), конец места (FR_OK при bw < 4096 -> STOPPED, Docs/05 §1)
- * и лестница ошибок записи (Docs/03 §2.6).
+  * M2 закрыл контейнер (Docs/04 §1.2/§2/§3): заголовок файла VLOG — 4096 Б
+  * (64 Б структуры + hdr_crc32) пишется и f_sync-ится сразу после f_open, до
+  * первого блока данных; каждый блок получает 16-байтный заголовок
+  * (block_seq, sample_index, sample_count, flags, temp_i8, crc32_payload).
+  * Ещё НЕ делаются (следующие шаги): конец места (FR_OK при bw < 4096 ->
+  * STOPPED + PARTIAL, Docs/05 §1), лестница ошибок записи (Docs/03 §2.6),
+  * флаги SENSOR_OVR/PARTIAL/VDD_LOW и реальная temp_i8 (Docs/04 §3.1, §3).
  *
  * Индикация (Docs/06_error.md):
  *   карта смонтирована  -> 3 быстрые вспышки PB2
@@ -76,8 +83,9 @@
  * ТОЛЬКО на изменение счётчика и с кодом bsp_capture_last_error()
  * (расшифровка кодов — bsp_capture.h), захват продолжается.
  *
- * Контейнер VLOG (block_seq/CRC32), кнопка PC13 и запись по кольцу на этом
- * этапе сознательно НЕ подключаются.
+ * Контейнер VLOG (заголовок файла, block_seq/CRC32 блоков) подключён на M2;
+ * кнопка PC13 и машина состояний IDLE/RECORDING/STOPPED сознательно НЕ
+ * подключаются (этап D1.4/M2, Docs/05 §1).
  */
 
 #include "stm32f4xx_hal.h"
@@ -87,6 +95,7 @@
 #include "bsp_iwdg.h"
 #include "bsp_sdio.h"
 #include "bsp_uart.h"
+#include "crc32.h"
 #include "log_ring.h"
 #include "stm32f4xx_it.h"
 
@@ -162,10 +171,71 @@
    Docs/04 §1.3). Независим от RUN_SYNC_BLOCKS_STEP: отчёт дешевле сброса FAT */
 #define RUN_LOG_BLOCKS_STEP 100u
 
+/* --- контейнер VLOG (M2 / D1.5, Docs/04 §2) ---
+   Заголовок файла: 64 байта полезной структуры + нули до конца 4096 Б.
+   Смещения полей — строго таблица Docs/04 §2. Все многобайтовые поля —
+   little-endian (Docs/04 §1.2), поэтому пишем байтами: в заголовке есть
+   нечётные смещения (0x0C u2, 0x0E u2, 0x14 u4), access-ширина не спасает. */
+#define VLOG_FILE_HEADER_SIZE 4096u /* Docs/04 §1.2: блок данных стартует с 0x1000 */
+#define VLOG_MAGIC_OFF 0x00u           /* char[4] "VLOG" */
+#define VLOG_VERSION_OFF 0x04u       /* u16 = 1 */
+#define VLOG_HEADER_SIZE_OFF 0x06u   /* u16 = 4096 */
+#define VLOG_SAMPLE_RATE_OFF 0x08u   /* u32 = 1600 */
+#define VLOG_FS_G_OFF 0x0Cu          /* u16 = 16 (диапазон в g) */
+#define VLOG_LSB_PER_G_OFF 0x0Eu     /* u16 = 2048 (находка A17, точный масштаб) */
+#define VLOG_ACC_CONF_OFF 0x10u      /* u8 = 0x1C (1600 Гц, OSR2) */
+#define VLOG_ACC_RANGE_OFF 0x11u     /* u8 = 0x0C (+/-16 g) */
+#define VLOG_FIFO_CFG0_OFF 0x12u     /* u8 = 0x0E (порог 56 Б = 8 фреймов) */
+#define VLOG_FIFO_CFG1_OFF 0x13u     /* u8 = 0x50 (Accel + Header mode) */
+#define VLOG_BLOCK_SIZE_OFF 0x14u    /* u32 = 4096 */
+#define VLOG_SAMPLES_PER_BLOCK_OFF 0x18u /* u32 = 680 */
+#define VLOG_SENSOR_CHIP_ID_OFF 0x1Cu    /* u8 = 0xD1 (единственный источник, A18) */
+#define VLOG_HDR_CRC_OFF 0x3Cu       /* u32: CRC32 от байт 0x00..0x3B */
+#define VLOG_HDR_CRC_COVER 0x3Cu     /* длина покрытия hdr_crc32 */
+
+/* Значения полей формата: соответствуют конфигурации датчика (Docs/02 §4 п.5) */
+#define VLOG_SAMPLE_RATE_HZ 1600u
+#define VLOG_FS_G 16u
+#define VLOG_LSB_PER_G 2048u
+#define VLOG_ACC_CONF 0x1Cu
+#define VLOG_ACC_RANGE 0x0Cu
+#define VLOG_FIFO_CONFIG_0 0x0Eu
+#define VLOG_FIFO_CONFIG_1 0x50u
+#define VLOG_SENSOR_CHIP_ID BMI160_CHIP_ID
+
+/* --- заголовок блока (M2, Docs/04 §3) --- */
+#define VLOG_BLOCK_SEQ_OFF 0x00u        /* u32: 0, 1, 2, ... */
+#define VLOG_SAMPLE_INDEX_OFF 0x04u     /* u32: позиция в сетке ODR (находка A19) */
+#define VLOG_SAMPLE_COUNT_OFF 0x08u     /* u16: 680 для целых блоков */
+#define VLOG_FLAGS_OFF 0x0Au            /* u8: биты 3..0, резерв 7..4 обязан быть 0 */
+#define VLOG_FLAG_OVERFLOW 0x01u        /* бит 0: блоки, сброшенные кольцом (§3.1) */
+#define VLOG_TEMP_I8_OFF 0x0Bu          /* i8: температура датчика в °C, точность ±1 °C */
+#define VLOG_BLOCK_CRC_OFF 0x0Cu        /* u32: CRC32 от байт 0x10..0xFFF (§3.2) */
+#define VLOG_PAYLOAD_SIZE (RING_BLOCK_SIZE - RING_HEADER_SIZE) /* 4080 Б */
+
+/* temp_i8 = 23 °C — ВРЕМЕННОЕ ЗНАЧЕНИЕ (dummy): регистр температуры датчика
+   (TEMP8, Docs/02 §5) bsp_capture ещё не передаёт потребителю. Реальное значение
+   подключается вместе с флагом SENSOR_OVR (этап D1.2/D1.3). */
+#define VLOG_TEMP_I8_DUMMY 23
+
+/* Кто выставляет биты flags (Docs/04 §3.1):
+   бит 0 OVERFLOW  — ring_overflow_count(), реализован ниже;
+   бит 1 SENSOR_OVR — bsp_capture_sensor_ovr_count() / skip-кадр 0x40 (D1.2/D1.3);
+   бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
+   бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1).
+   Каждый из них обязан попасть в заголовок на своём этапе, а не молчать
+   (rules/03-discipline «No silent failures»). */
+
 /* Тестовый блок 4096 байт. f_write -> disk_write -> HAL_SD_WriteBlocks_DMA,
    поэтому буфер обязан лежать в D1 SRAM и быть выровнен по 4 (Docs/01 §5,
    Docs/03 §1); проверка буфера в lib/FatFs/diskio.c иначе вернёт RES_PARERR */
 static uint8_t test_block[TEST_WRITE_BYTES] __attribute__((section(".d1ram"), aligned(4)));
+
+/* Буфер заголовка файла VLOG (Docs/04 §2): заполняется и отдаётся в f_write
+   ОДИН раз сразу после f_open, поэтому в DMA не участвует сам — но f_write
+   идёт через disk_write -> HAL_SD_WriteBlocks_DMA, и проверка адреса в
+   lib/FatFs/diskio.c требует D1 SRAM + aligned(4) (Docs/01 §5). */
+static uint8_t log_file_header[VLOG_FILE_HEADER_SIZE] __attribute__((section(".d1ram"), aligned(4)));
 
 /* Контекст тома FatFs: FATFS и FIL содержат по секторному буферу 512 Б и
    участвуют в DMA-путях чтения/записи (fs.win при f_mount/FAT, test_file.buf
@@ -194,6 +264,12 @@ static uint8_t g_log_name_used[(LOG_NAME_MAX_INDEX + 1u + 7u) / 8u];
    Оба — не DMA-контекст: обычная .bss, не .d1ram (Docs/01 §5) */
 static uint32_t g_blocks_written;
 static uint32_t g_write_errors;
+
+/* Снимок ring_overflow_count() на момент последнего сдвига tail (Docs/04 §3.1,
+   бит 0 OVERFLOW): прирост счётчика между блоками = сброшенные производителем
+   блоки, флаг обязан попасть в СЛЕДУЮЩИЙ публикуемый блок, а не молчать.
+   Это НЕ DMA-контекст: обычная .bss (Docs/01 §5). */
+static uint32_t g_ring_ovr_at_last_advance;
 
 /* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
@@ -341,6 +417,99 @@ static void fill_test_block(void)
     for (uint32_t i = 0u; i < TEST_WRITE_BYTES; i++) {
         test_block[i] = (i < TEST_HEADER_BYTES) ? (uint8_t)TEST_HEADER_FILL : (uint8_t)i;
     }
+}
+
+/* --- служебные функции контейнера VLOG (M2, Docs/04 §2..§3) --- */
+
+/** Записать u16 little-endian (Docs/04 §1.2). */
+static void vlog_put_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+/** Записать u32 little-endian (Docs/04 §1.2). */
+static void vlog_put_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/**
+ * Собрать 4096-байтный заголовок файла (Docs/04 §2): 64 байта структуры +
+ * нули до конца. hdr_crc32 (0x3C) = CRC32 IEEE 802.3 от байт 0x00..0x3B в
+ * форме zlib.crc32: начальное значение 0xFFFFFFFF, итог XOR 0xFFFFFFFF.
+ * Заголовок пишется ОДИН раз до первого блока данных (Docs/04 §1.2) и больше
+ * не переписывается в течение сессии.
+ */
+static void build_file_header(void)
+{
+    for (uint32_t i = 0u; i < VLOG_FILE_HEADER_SIZE; i++) {
+        log_file_header[i] = 0u;
+    }
+
+    log_file_header[VLOG_MAGIC_OFF + 0u] = 'V';
+    log_file_header[VLOG_MAGIC_OFF + 1u] = 'L';
+    log_file_header[VLOG_MAGIC_OFF + 2u] = 'O';
+    log_file_header[VLOG_MAGIC_OFF + 3u] = 'G';
+
+    vlog_put_u16(&log_file_header[VLOG_VERSION_OFF], 1u);
+    vlog_put_u16(&log_file_header[VLOG_HEADER_SIZE_OFF], VLOG_FILE_HEADER_SIZE);
+    vlog_put_u32(&log_file_header[VLOG_SAMPLE_RATE_OFF], VLOG_SAMPLE_RATE_HZ);
+    vlog_put_u16(&log_file_header[VLOG_FS_G_OFF], VLOG_FS_G);
+    vlog_put_u16(&log_file_header[VLOG_LSB_PER_G_OFF], VLOG_LSB_PER_G);
+
+    log_file_header[VLOG_ACC_CONF_OFF] = VLOG_ACC_CONF;
+    log_file_header[VLOG_ACC_RANGE_OFF] = VLOG_ACC_RANGE;
+    log_file_header[VLOG_FIFO_CFG0_OFF] = VLOG_FIFO_CONFIG_0;
+    log_file_header[VLOG_FIFO_CFG1_OFF] = VLOG_FIFO_CONFIG_1;
+
+    vlog_put_u32(&log_file_header[VLOG_BLOCK_SIZE_OFF], RING_BLOCK_SIZE);
+    vlog_put_u32(&log_file_header[VLOG_SAMPLES_PER_BLOCK_OFF], RING_SAMPLES_PER_BLOCK);
+
+    log_file_header[VLOG_SENSOR_CHIP_ID_OFF] = VLOG_SENSOR_CHIP_ID;
+
+    vlog_put_u32(&log_file_header[VLOG_HDR_CRC_OFF],
+                 crc32_update(0xFFFFFFFFu, log_file_header, VLOG_HDR_CRC_COVER) ^ 0xFFFFFFFFu);
+}
+
+/**
+ * Заполнить 16-байтный заголовок блока (Docs/04 §3).
+ *   block_seq      — счётчик целых блоков, первый блок данных = 0;
+ *   sample_index   — номинальная позиция в сетке ODR (находка A19). На этом
+ *                    этапе потерь нет, поэтому строго k * 680; когда
+ *                    производитель начнёт учитывать потерянные сэмплы, шаг
+ *                    становится 1 + lost (правило §3: lost >= 0);
+ *   sample_count   — 680: consumer пишет только целые, полностью
+ *                    опубликованные блоки кольца; неполный хвост (PARTIAL) —
+ *                    ring_seal_partial();
+ *   flags          — бит 0 OVERFLOW: кольцо сообщило о сброшенном блоке после
+ *                    последнего сдвига tail -> флаг идёт в СЛЕДУЮЩИЙ
+ *                    публикуемый блок (Docs/04 §3.1); биты 1..3 — на своих
+ *                    этапах (см. define VLOG_FLAGS_OFF выше);
+ *   temp_i8        — 23 °C, временное значение (реальный пересчёт температуры
+ *                    датчика — Docs/02 §5, bsp_capture его ещё не передаёт);
+ *   crc32_payload  — CRC32 от 4080 байт нагрузки 0x10..0xFFF, заголовок CRC
+ *                    не покрыт (решение §3.2 — не расширять).
+ * Порядок фиксирован: поля заголовка -> CRC по нагрузке -> crc32_payload.
+ * Стоимость: 4080 байт ~ 0.15..0.3 мс на 84 МГц, в бюджет блока (Docs/03 §2.4)
+ * входит; f_write идёт сразу после и получает слот в неизменном виде.
+ */
+static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint8_t flags)
+{
+    vlog_put_u32(&block[VLOG_BLOCK_SEQ_OFF], block_seq);
+    vlog_put_u32(&block[VLOG_SAMPLE_INDEX_OFF], block_seq * RING_SAMPLES_PER_BLOCK);
+    vlog_put_u16(&block[VLOG_SAMPLE_COUNT_OFF], RING_SAMPLES_PER_BLOCK);
+    block[VLOG_FLAGS_OFF] = flags;
+    block[VLOG_TEMP_I8_OFF] = (uint8_t)VLOG_TEMP_I8_DUMMY;
+
+    /* CRC считается ПОСЛЕ заполнения заголовка и только по нагрузке
+       0x10..0xFFF (заголовок CRC не покрыт, Docs/04 §3.2) */
+    vlog_put_u32(&block[VLOG_BLOCK_CRC_OFF],
+                 crc32_update(0xFFFFFFFFu, block + RING_HEADER_SIZE, VLOG_PAYLOAD_SIZE) ^
+                     0xFFFFFFFFu);
 }
 
 /**
@@ -537,6 +706,11 @@ int main(void)
     static uint32_t last_ring_ovr = 0u;
 
     bsp_meminit();
+
+    /* Таблица CRC32 строится СРАЗУ после обнуления CCM: .ccmram — NOLOAD,
+       значения из flash не подтягиваются (Docs/01 §5, Docs/04 §3.2, этап D1.5) */
+    crc32_init();
+
     HAL_Init();
 
     /* PB2 настраиваем до тактирования: сбой HSE/PLL должен отмигать код 1
@@ -704,13 +878,15 @@ int main(void)
        (Docs/03 §2.6 шаг 4) — это часть лестницы потребителя.
        Свободных имён нет (LOG_9999.BIN занят) — сессия не начинается, прибор
        остаётся в IDLE-сердцебиении, в UART строка NO_NAME, отдельного LED-кода
-       нет (Docs/04 §1.1, Docs/06 §3.2). ---
-       Заголовок файла VLOG (первые 4096 Б + f_sync сразу после f_open,
-       Docs/04 §1.2, Docs/05 §2.2) на этом этапе СОЗНАТЕЛЬНО НЕ пишется:
-       контейнер (magic/lsb_per_g/hdr_crc32, block_seq, CRC32 полезной нагрузки)
-       — следующий шаг. Цикл потребителя ниже пишет блок как есть: 16 байт
-       заголовка блока остаются тем, что в них оставил стартовый обнуитель
-       (.d1ram входит в диапазон _sbss.._ebss), т.е. нулями. --- */
+        нет (Docs/04 §1.1, Docs/06 §3.2). ---
+        M2: заголовок файла VLOG (первые 4096 Б) пишется и сбрасывается через
+        f_sync СРАЗУ после f_open, до первого блока данных (Docs/04 §1.2):
+        при обрыве питания позже метаданные формата (magic, sample_rate_hz,
+        lsb_per_g, hdr_crc32) не должны зависеть от того, дожил ли файл до
+        закрытия. Заголовок больше не переписывается в течение сессии; сбой
+        f_write/f_sync здесь — код 4 (Docs/06 §3). Потребитель ниже заполняет
+        16-байтный заголовок каждого блока (block_seq, sample_index, flags,
+        temp_i8, crc32_payload — Docs/04 §3) перед отдачей слота в f_write. --- */
     bsp_uart_printf("[BOOT] Searching free LOG name ...\r\n");
     bsp_iwdg_feed();
     fr = open_next_log_file(&test_file, log_name);
@@ -727,6 +903,33 @@ int main(void)
 
     bsp_uart_printf("[BOOT] LOG file: %s\r\n", log_name);
 
+    /* --- M2: заголовок файла VLOG до первого блока данных (Docs/04 §1.2) ---
+       build_file_header() заполняет 64 байта структуры (Docs/04 §2) и нули до
+       конца 4096 Б; hdr_crc32 — CRC32 от байт 0x00..0x3B. Сбой записи или
+       сброса — код 4 (Docs/06 §3): без заголовка часы CRC-валидных блоков
+       нечитаемы (Docs/04 §4 шаг 1 требует magic), молчать нельзя. */
+    build_file_header();
+    bsp_iwdg_feed();
+    bw = 0u;
+    fr = f_write(&test_file, log_file_header, (UINT)VLOG_FILE_HEADER_SIZE, &bw);
+    if (fr != FR_OK || bw != (UINT)VLOG_FILE_HEADER_SIZE) {
+        bsp_uart_printf("[BOOT] ERR: file header write failed (%u, bytes=%u)\r\n",
+                        (unsigned int)fr, (unsigned int)bw);
+        fault_blink_code(4u);
+    }
+
+    /* f_sync ОБЯЗАТЕЛЕН сразу после заголовка, до первого блока данных
+       (Docs/04 §1.2): метаданные формата обязаны пережить обрыв питания даже
+       если до f_close дело не дошло */
+    bsp_iwdg_feed();
+    fr = f_sync(&test_file);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[BOOT] ERR: file header sync failed (%u)\r\n", (unsigned int)fr);
+        fault_blink_code(4u);
+    }
+
+    bsp_uart_printf("[BOOT] VLOG file header written and synced\r\n");
+
     /* --- рабочий цикл: производитель в прерываниях + потребитель (D1.3) ---
        Захват (Docs/02 §4 п.1..4, Docs/05 §2 п.1): INT1 (или флаг TIM2 каждые
        10 мс) -> bsp_capture_start_dma(): Quiesce -> FIFO_LENGTH ->
@@ -742,8 +945,12 @@ int main(void)
        Docs/03 §2.4), а датчик продолжает наполнять кольцо.
        Этот цикл так же удерживает весь путь захвата от линкерского
        --gc-sections. */
-    while (1) {
-        bool need_capture;
+     while (1) {
+         bool need_capture;
+         /* Снимок счётчика сброшенных кольцом блоков на ЭТОТ проход: он
+            обслуживает и бит OVERFLOW заголовка блока (Docs/04 §3.1), и
+            UART-отчёт ниже — счётчик читается один раз за итерацию */
+         uint32_t ovr = ring_overflow_count();
 
         /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
            INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий
@@ -826,13 +1033,30 @@ int main(void)
            один блок за 425 мс (Docs/04 §1.3), а запас кольца — 15 целых блоков
            = 6.375 с (Docs/05 §2.1), так что кольцу хватает и одного блока за
            проход главного цикла.
-           Ещё НЕ делаются (следующий шаг): CRC32 полезной нагрузки + block_seq в
-           16-байтном заголовке блока (Docs/04 §3), заголовок файла VLOG сразу
-           после f_open (Docs/04 §1.2), лестница ошибок записи L0/L1
-           (Docs/03 §2.6) и штатный STOPPED по концу места (Docs/05 §1). */
+            M2 (Docs/04 §3): перед f_write stamp_block_header() заполняет
+            16-байтный заголовок блока — block_seq = g_blocks_written (первый
+            блок данных = 0), sample_index = k * 680 (находка A19, потерь на
+            этом этапе нет), sample_count = 680, бит 0 OVERFLOW из
+            ring_overflow_count(), temp_i8 = 23 (временное значение),
+            crc32_payload = zlib.crc32 по байтам 0x10..0xFFF (заголовок CRC не
+            покрыт, §3.2). При сбойной записи заголовок остаётся от этого же
+            block_seq: tail не сдвинут, блок READY и будет записан повторно.
+            Ещё НЕ делаются (следующие шаги): лестница ошибок записи L0/L1
+            (Docs/03 §2.6), конец места + PARTIAL через ring_seal_partial()
+            (Docs/05 §1), флаги SENSOR_OVR/VDD_LOW (Docs/04 §3.1) и реальная
+            temp_i8 (Docs/02 §5). */
         if (ring_block_ready()) {
             uint8_t *block_ptr = ring_tail_ptr();
             FRESULT wr;
+            uint8_t block_flags = 0u;
+
+            /* Docs/04 §3.1 бит 0: кольцо сбросило блок после последнего
+               подтверждения записи -> OVERFLOW в этот (следующий) блок */
+            if (ovr != g_ring_ovr_at_last_advance) {
+                block_flags |= VLOG_FLAG_OVERFLOW;
+            }
+
+            stamp_block_header(block_ptr, g_blocks_written, block_flags);
 
             bw = 0u;
             wr = f_write(&test_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
@@ -840,6 +1064,10 @@ int main(void)
             if (wr == FR_OK && bw == (UINT)RING_BLOCK_SIZE) {
                 ring_advance_tail();
                 g_blocks_written++;
+                /* Флаг OVERFLOW отдан этому блоку: снимок счётчика переносится
+                   на момент подтверждения записи (следующий блок стартует с 0
+                   по бит 0, если новых сбросов не было) */
+                g_ring_ovr_at_last_advance = ovr;
 
                 if ((g_blocks_written % RUN_LOG_BLOCKS_STEP) == 0u) {
                     bsp_uart_printf("[RUN] Blocks written: %u\r\n", (unsigned int)g_blocks_written);
@@ -885,9 +1113,10 @@ int main(void)
         /* Отставание записи от захвата видно по кольцу: сброшенных блоков нет —
            consumer успевает, есть — карта медленнее профиля (Docs/03 §2.4:
            устойчивая пауза 450 мс/блок съедает 15 блоков примерно за 250
-           блоков). Печать — только на изменение счётчика. */
+           блоков). Печать — только на изменение счётчика. ovr — снимок этого
+           прохода, он же обслужен битом OVERFLOW в заголовке блока выше
+           (счётчик не читается дважды). */
         {
-            uint32_t ovr = ring_overflow_count();
             if (ovr != last_ring_ovr) {
                 bsp_uart_printf("[RUN] WARN: ring blocks dropped = %u\r\n", (unsigned int)ovr);
                 last_ring_ovr = ovr;
