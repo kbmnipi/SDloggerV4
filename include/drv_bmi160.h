@@ -26,14 +26,11 @@ extern "C" {
 /** Ожидаемый идентификатор BMI160 в регистре CHIP_ID (0x00). */
 #define BMI160_CHIP_ID 0xD1u
 
-/**
- * Порог FIFO (watermark), при котором датчик поднимает INT1:
- * 14 шагов по 4 байта = 56 байт = 8 фреймов по 7 байт (Docs/02 §3).
- */
-#define BMI160_FIFO_WATERMARK_BYTES 56u
-
-/** Максимальное содержимое FIFO датчика, байт (Docs/02 §2: 1024). */
-#define BMI160_FIFO_LENGTH_MAX 1024u
+/* Прежние BMI160_FIFO_WATERMARK_BYTES (56) и BMI160_FIFO_LENGTH_MAX (1024)
+   УДАЛЕНЫ на этапе M2.1: в коде не использовались нигде (Docs/02 §4 — условие
+   страховки TIM2 только «fifo_bytes >= 7»), а их смысл задаёт профиль
+   include/config.h (BMI160_FIFO_CONFIG_0_VALUE = 0x0E -> 14 * 4 = 56 байт) и
+   Docs/02 §2 (FIFO датчика = 1024 байта, порог SENSOR_OVR >= 1015 — src/bsp_capture.c). */
 
 /**
  * Регистры температуры (Docs/02 §2, §5, этап D1.2b): 16-битное знаковое

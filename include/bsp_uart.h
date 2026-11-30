@@ -11,6 +11,14 @@
  *
  * bsp_uart_printf() НЕ безопасна из ISR: общий статический буфер формата и
  * блокирующая передача. Вызывать только из контекста main().
+ *
+ * master-переключатель DEBUG_UART (include/config.h, Docs/06 §4): при
+ * DEBUG_UART == 0 вместо деклараций подставляются static inline пустые
+ * функции — bsp_uart_init() не тактирует USART1 и не трогает PA9/PA10,
+ * bsp_uart_printf() не порождает ни строк, ни кода (аргументы вызова
+ * остаются ВЫРАЖЕНИЯМИ, поэтому вызывающий не получает -Wunused-* на
+ * переменных, нужных только для печати), bsp_uart_ready() == false,
+ * bsp_uart_error_count() == 0. Весь UART-модуль при этом не линкуется.
  */
 
 #ifndef BSP_UART_H
@@ -19,11 +27,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "config.h"
 #include "stm32f4xx_hal.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#if DEBUG_UART
 
 /**
  * Инициализация USART1 (PA9/PA10, AF7, 115200 8N1, 16x oversampling).
@@ -54,6 +65,35 @@ uint32_t bsp_uart_error_count(void);
  * за компилятором (-Wformat).
  */
 int bsp_uart_printf(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+#else /* DEBUG_UART == 0: лог отсутствует целиком */
+
+static inline void bsp_uart_init(void)
+{
+}
+
+static inline bool bsp_uart_ready(void)
+{
+    return false;
+}
+
+static inline uint32_t bsp_uart_error_count(void)
+{
+    return 0u;
+}
+
+/* int возвращаемый, чтобы вызов оставался выражением того же типа, что и при
+   включённом логе; format(printf, 1, 2) сохранён — проверка формата не
+   «выключается» вместе с логом. Атрибут обязан стоять ПЕРЕД декларатором:
+   в определении функции GCC не принимает его после списка параметров */
+__attribute__((format(printf, 1, 2))) static inline int bsp_uart_printf(const char *format, ...)
+{
+    (void)format;
+
+    return 0;
+}
+
+#endif /* DEBUG_UART */
 
 #ifdef __cplusplus
 }

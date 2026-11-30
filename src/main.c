@@ -15,7 +15,8 @@
  *   5)  system_clock_84mhz_hse()   — любой сбой -> fault_blink_code1()
  *   6)  bsp_uart_init()            — отладочный лог UART1 PA9/PA10 (Docs/06 §4),
  *                                    строго после тактирования: BRR считается
- *                                    от APB2 = 84 МГц
+ *                                    от APB2 = 84 МГц; целиком исключается из
+ *                                    сборки при DEBUG_UART == 0 (config.h)
  *   7)  drv_bmi160_spi_init()      — false -> fault_blink_code1()
  *   8)  drv_bmi160_init_sensor()   — CHIP_ID != 0xD1 -> fault_blink_code1()
  *   9)  ring_init()                — кольцо 16 x 4096 байт в D1 SRAM
@@ -162,6 +163,7 @@
 
 #include "stm32f4xx_hal.h"
 
+#include "config.h"
 #include "drv_bmi160.h"
 #include "bsp_button.h"
 #include "bsp_capture.h"
@@ -308,14 +310,20 @@ typedef enum {
 #define VLOG_HDR_CRC_OFF 0x3Cu       /* u32: CRC32 от байт 0x00..0x3B */
 #define VLOG_HDR_CRC_COVER 0x3Cu     /* длина покрытия hdr_crc32 */
 
-/* Значения полей формата: соответствуют конфигурации датчика (Docs/02 §4 п.5) */
+/* Значения полей формата берутся из профиля include/config.h (Docs/02 §3,
+   этап M2.1): заголовок файла обязан описывать ровно тот профиль, которым
+   реально работает датчик, поэтому ACC_CONF / ACC_RANGE / FIFO_CONFIG_*
+   правятся ОДНИМ местом — в config.h. Производные числа ниже обязаны
+   соответствовать этим регистрам (1600 Гц <-> acc_odr = 1100, +/-16 g <->
+   2048 LSB/g, Docs/02 §3) и меняются вместе с профилем; расхождение видит
+   парсер Docs/04 §4 на ПК. */
 #define VLOG_SAMPLE_RATE_HZ 1600u
 #define VLOG_FS_G 16u
 #define VLOG_LSB_PER_G 2048u
-#define VLOG_ACC_CONF 0x1Cu
-#define VLOG_ACC_RANGE 0x0Cu
-#define VLOG_FIFO_CONFIG_0 0x0Eu
-#define VLOG_FIFO_CONFIG_1 0x50u
+#define VLOG_ACC_CONF BMI160_ACC_CONF_VALUE
+#define VLOG_ACC_RANGE BMI160_ACC_RANGE_VALUE
+#define VLOG_FIFO_CONFIG_0 BMI160_FIFO_CONFIG_0_VALUE
+#define VLOG_FIFO_CONFIG_1 BMI160_FIFO_CONFIG_1_VALUE
 #define VLOG_SENSOR_CHIP_ID BMI160_CHIP_ID
 
 /* --- заголовок блока (M2, Docs/04 §3; флаги и sample_index — D1.2b) --- */
@@ -331,6 +339,11 @@ typedef enum {
 #define VLOG_FLAG_SENSOR_OVR 0x02u      /* бит 1: захват (fifo>=1015 / 0x40 / 0x80 0x00),
                                            flag уже лежит в слоте (Docs/04 §3.1, D1.2b) */
 #define VLOG_FLAG_PARTIAL 0x04u         /* бит 2: неполный последний блок (§3.1, seal) */
+#define VLOG_FLAG_VDD_LOW 0x08u         /* бит 3: питание просело (VREFINT < 3.00 В либо
+                                           PVD 2.9 В), Docs/04 §3.1 / Docs/06 §2.1. В M2.1
+                                           задан только как ИМЯ сводки [STOP]: монитор
+                                           VREFINT/PVD появляется на этапе M2.2 и выставит
+                                           бит через flags слота кольца */
 #define VLOG_TEMP_I8_OFF 0x0Bu          /* i8: температура датчика в °C, точность ±1 °C */
 #define VLOG_BLOCK_CRC_OFF 0x0Cu        /* u32: CRC32 от байт 0x10..0xFFF (§3.2) */
 #define VLOG_PAYLOAD_SIZE (RING_BLOCK_SIZE - RING_HEADER_SIZE) /* 4080 Б */
@@ -341,16 +354,19 @@ typedef enum {
    Заглушка VLOG_TEMP_I8_DUMMY = 23 удалена. */
 
 /* Кто выставляет биты flags (Docs/04 §3.1, связка закрыта на D1.2b):
-    бит 0 OVERFLOW  — кольцо: ring_note_dropped_block() помечает СЛЕДУЮЩИЙ
-                       публикуемый слот; consumer забирает через
-                       ring_pending_flags() и гасит после подтверждения записи;
-    бит 1 SENSOR_OVR — захват: bsp_capture (fifo >= 1015, skip-кадр 0x40,
-                       маркер 0x80 0x00, сбой FIFO_LENGTH) помечает ТЕКУЩИЙ
-                       набираемый слот (ring_report_sample_loss);
-    бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
-    бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1) — ЖДЁТ этап M2.
-    Каждый из выставленных битов обязан попасть в заголовок, а не молчать
-    (rules/03-discipline «No silent failures»). */
+     бит 0 OVERFLOW  — кольцо: ring_note_dropped_block() помечает СЛЕДУЮЩИЙ
+                        публикуемый слот; consumer забирает через
+                        ring_pending_flags() и гасит после подтверждения записи;
+     бит 1 SENSOR_OVR — захват: bsp_capture (fifo >= 1015, skip-кадр 0x40,
+                        маркер 0x80 0x00, сбой FIFO_LENGTH) помечает ТЕКУЩИЙ
+                        набираемый слот (ring_report_sample_loss);
+     бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
+     бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1) — ЖДЁТ этап
+                        M2.2 (в M2.1 заготовлено только имя в сводке [STOP]).
+     Каждый из выставленных битов обязан попасть в заголовок, а не молчать
+     (rules/03-discipline «No silent failures»).
+     Все выставленные биты сессии дополнительно собираются ИЛИ-маской
+     g_session_flags и печатаются в сводке [STOP] (Docs/06 §4, этап M2.1). */
 
 /* Настольный test_block[4096] (запись TEST.BIN) УДАЛЁН на этапе D1.6:
    тестового файла в прошивке больше нет, настольная проверка пути записи
@@ -406,6 +422,13 @@ static FRESULT g_last_write_fr;
    L1_MAX_RECOVERIES). Обнуляется при старте сессии: счётчик относится к
    файлу/сессии, а не к времени жизни прошивки. */
 static uint32_t g_l1_recoveries;
+
+/* ИТОГОВАЯ ИЛИ-МАСКА флагов заголовков блоков ТЕКУЩЕЙ сессии (Docs/06 §4,
+   этап M2.1): бит 0 OVERFLOW, бит 1 SENSOR_OVR, бит 2 PARTIAL, бит 3 VDD_LOW
+   (M2.2). Сбрасывается в start_recording() и пополняется в stamp_block_header(),
+   т.е. флаг виден в сводке [STOP] ровно тогда, когда он реально был поставлен
+   в заголовок блока. Не DMA-контекст: обычная .bss (Docs/01 §5). */
+static uint8_t g_session_flags;
 
 /* Время обслуживания блоков (Docs/03 §2.4): пик и сумма в мс. Это же закрывает
    открытый пункт приёмки M1 — «замерного лога пауз CMD13 в репозитории нет»
@@ -686,6 +709,14 @@ static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint16_t samp
     vlog_put_u16(&block[VLOG_SAMPLE_COUNT_OFF], sample_count);
     block[VLOG_FLAGS_OFF] = flags;
     block[VLOG_TEMP_I8_OFF] = (uint8_t)g_last_temp_i8;
+
+    /* Сводка сессии (Docs/06 §4, этап M2.1): каждый выставленный флаг заголовка
+       дополнительно попадает в ИЛИ-маску сессии и будет напечатан в [STOP].
+       Маска пополняется именно здесь, а не в вызывающем: единственный путь
+       флагов в файл — этот штамп, значит маска не может разминуться с тем,
+       что реально записано в заголовок (в т.ч. бит 3 VDD_LOW, когда его
+       начнёт выставлять монитор питания на M2.2) */
+    g_session_flags |= flags;
 
     /* CRC считается ПОСЛЕ заполнения заголовка и только по нагрузке
        0x10..0xFFF (заголовок CRC не покрыт, Docs/04 §3.2) */
@@ -1181,6 +1212,9 @@ static bool start_recording(void)
     /* ring_init() обнулил сетку ODR, флаги слотов и снимки sample_index
        (Docs/04 §3, D1.2b) — сессия стартует с grid = 0 и пустых флагов */
     g_l1_recoveries = 0u;
+    /* ИЛИ-маска флагов сессии начинается пустой (Docs/06 §4, M2.1): сводка
+       [STOP] обязана относится только к этой сессии, а не к предыдущей */
+    g_session_flags = 0u;
     g_service_max_ms = 0u;
     g_service_total_ms = 0u;
     g_service_warn_shown = false;
@@ -1308,15 +1342,27 @@ static void stop_recording(void)
         bsp_uart_printf("[STOP] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
     }
 
-    /* Итог сессии (Docs/06 §4: имя файла, кол-во блоков, переполнения, причина
-       остановки). Время обслуживания блоков — замер бюджета Docs/03 §2.4 и
-       ответ на открытый пункт приёмки M1 («замерного лога пауз CMD13 нет») */
-    bsp_uart_printf("[STOP] LOG file: %s, blocks = %u, write errors = %u, L1 = %u, ring dropped = %u, svc max = %u ms, svc avg = %u ms\r\n",
+    /* Итог сессии (Docs/06 §4: имя файла, кол-во блоков, переполнения, наличие
+       флагов заголовков блоков и причина остановки). Время обслуживания блоков —
+       замер бюджета Docs/03 §2.4 и ответ на открытый пункт приёмки M1
+       («замерного лога пауз CMD13 нет»). ИТОГ ДВЕ СТРОКИ: буфер форматтера
+       128 байт (UART_PRINT_BUF_SIZE, src/bsp_uart.c), а переполнение буфера
+       bsp_uart_printf() считает ошибкой и печатает строку усечённой — одна
+       строка со всеми счётчиками уже упиралась в потолок, поэтому сводка
+       флагов (этап M2.1) выведена отдельной строкой. Причина остановки —
+       строки выше ([RUN] FULL / [STOP] ERR / [RUN] ERR: card removed). */
+    bsp_uart_printf("[STOP] LOG file: %s, blocks = %u, write errors = %u, L1 = %u, ring dropped = %u\r\n",
                     g_log_name, (unsigned int)g_blocks_written, (unsigned int)g_write_errors,
-                    (unsigned int)g_l1_recoveries, (unsigned int)ring_overflow_count(),
+                    (unsigned int)g_l1_recoveries, (unsigned int)ring_overflow_count());
+    bsp_uart_printf("[STOP] svc max = %u ms, svc avg = %u ms, flags = 0x%02X%s%s%s%s\r\n",
                     (unsigned int)g_service_max_ms,
                     (unsigned int)(g_blocks_written != 0u ? (g_service_total_ms / g_blocks_written)
-                                                          : 0u));
+                                                          : 0u),
+                    (unsigned int)g_session_flags,
+                    ((g_session_flags & VLOG_FLAG_OVERFLOW) != 0u) ? " OVF" : "",
+                    ((g_session_flags & VLOG_FLAG_SENSOR_OVR) != 0u) ? " SOVR" : "",
+                    ((g_session_flags & VLOG_FLAG_PARTIAL) != 0u) ? " PART" : "",
+                    ((g_session_flags & VLOG_FLAG_VDD_LOW) != 0u) ? " VDD" : "");
     g_log_name[0] = '\0';
 }
 

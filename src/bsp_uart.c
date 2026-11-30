@@ -11,11 +11,21 @@
  * Тактирование: USART1 висит на APB2 = 84 МГц, поэтому bsp_uart_init()
  * обязан вызываться ПОСЛЕ system_clock_84mhz_hse() — иначе BRR считается
  * от внутренней 16 МГц HSI и скорость окажется неверной.
+ *
+ * MASTER-ПЕРЕКЛЮЧАТЕЛЬ: весь файл компилируется только при DEBUG_UART == 1
+ * (include/config.h, Docs/01 §2, Docs/06 §4). При DEBUG_UART == 0 вместо
+ * этих функций include/bsp_uart.h подставляет static inline пустые тела,
+ * поэтому сюда не линкуется ни байта: USART1 не тактируется, PA9/PA10 не
+ * настраиваются, HAL_UART_MspInit()/HAL_UART_MspDeInit() не переопределяются
+ * (слабые версии HAL остаются неиспользованными — HAL_UART_Init() не
+ * вызывается вовсе).
  */
 
 #include "bsp_uart.h"
 
 #include <stdarg.h>
+
+#if DEBUG_UART
 
 /* PA9 = TX, PA10 = RX, AF7 (Docs/01 §2) */
 #define UART_INSTANCE USART1
@@ -298,3 +308,5 @@ int bsp_uart_printf(const char *format, ...)
 
     return len;
 }
+
+#endif /* DEBUG_UART */
