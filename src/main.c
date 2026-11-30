@@ -60,9 +60,20 @@
  * заголовок (block_seq, sample_index, sample_count, flags, temp_i8,
  * crc32_payload).
  * M2 закрыл машину состояний (Docs/05 §1, Docs/06 §1/§1.2): см. ниже.
- * Ещё НЕ делаются (следующие шаги): конец места (FR_OK при bw < 4096 ->
- * STOPPED + PARTIAL, Docs/05 §1) и извлечение карты (PA8) — D1.6, лестница
- * ошибок записи (Docs/03 §2.6) — D1.4, флаги SENSOR_OVR/VDD_LOW и реальная
+ * D1.4 закрыта лестница сбоев записи (Docs/03 §2.6): L0 (3 попытки одной
+ * блочной записи + abort_recover) осталась в disk_write, а L1 (f_sync +
+ * f_close -> f_mount(NULL) -> bsp_sdio_reinit() -> f_mount ->
+ * f_open(FA_OPEN_EXISTING) + f_lseek на objsize) исполняет потребитель через
+ * recover_session(), не более L1_MAX_RECOVERIES раз; «конец места» (FR_OK при
+ * bw < btw, Docs/03 §2.5) отделён от сбоя шины и ведёт сессию в STOPPED, а не
+ * в код ошибки; кормёжка IWDG в RECORDING идёт только по сдвигу tail
+ * (g_blocks_written), порог WRITE_HANG_TIMEOUT_MS -> печать причины + код 4
+ * (Docs/05 §2.3, Docs/06 §3.1); время обслуживания блока измеряется и
+ * печатается (Docs/03 §2.4 — закрывает открытый пункт приёмки M1: лог пауз
+ * CMD13).
+ * Ещё НЕ делаются (следующие шаги): извлечение карты в середине записи
+ * (PA8, антидребезг 20 мс) -> seal + STOPPED/ERROR — D1.6, удаление настольного
+ * TEST.BIN и вспышек «успех» — D1.6, флаги SENSOR_OVR/VDD_LOW и реальная
  * temp_i8 (Docs/04 §3.1, §3).
  *
  * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
@@ -205,6 +216,28 @@ typedef enum {
    STOPPED, а молча бросить незаписанный блок нельзя (запрет тихих потерь). */
 #define STOP_DRAIN_MAX_RETRIES 3u
 
+/* --- лестница ошибок записи (Docs/03 §2.5, §2.6, этап D1.4) ---
+   L0 (3 попытки одной блочной записи с abort_recover) живёт внутри disk_write:
+   это уровень, который не трогает состояние FatFs. L1 (f_sync + f_close ->
+   f_mount(NULL) -> bsp_sdio_reinit() -> f_mount -> f_open(FA_OPEN_EXISTING) +
+   f_lseek на конец) исполняет потребитель: изнутри живой операции FatFs ему
+   нельзя (Docs/03 §2.6 п.6). */
+/* L1 повторяется не более 2 раз (Docs/03 §2.6 п.4); после этого — остановка
+   записи и код 4 (Docs/03 §2.6 п.5, Docs/06 §3) */
+#define L1_MAX_RECOVERIES 2u
+
+/* Порог зависания записи, мс (Docs/05 §2.3, Docs/06 §3.1). Порядок
+   наблюдаемости обязан быть таким: 4000 мс (печать причины + код 4) < 5120 мс
+   (наихудший IWDG при быстром LSI) < 6375 мс (ёмкость кольца = потеря данных).
+   Порог выбран из разброса IWDG, а не из ёмкости кольца. */
+#define WRITE_HANG_TIMEOUT_MS 4000u
+
+/* Бюджет обслуживания одного блока (Docs/03 §2.4): средняя стоимость
+   (CMD13-ожидание + CRC32 + амортизация f_sync) обязана быть <= 400 мс, а
+   превышение 425 мс — темпа производителя при 1600 Гц (Docs/04 §1.3) —
+   считается ошибкой задержки и печатается в UART */
+#define BLOCK_SERVICE_WARN_MS 425u
+
 /* --- контейнер VLOG (M2 / D1.5, Docs/04 §2) ---
    Заголовок файла: 64 байта полезной структуры + нули до конца 4096 Б.
    Смещения полей — строго таблица Docs/04 §2. Все многобайтовые поля —
@@ -310,6 +343,22 @@ static uint32_t g_ring_ovr_at_last_advance;
    код» живёт в write_ring_block(), которую вызывают и рабочий цикл RECORDING,
    и остановка сессии, — поэтому счётчик файл-области, не локальный static. */
 static FRESULT g_last_write_fr;
+
+/* Сколько раз L1 уже выполнен в ТЕКУЩЕЙ сессии (Docs/03 §2.6 п.4: не более
+   L1_MAX_RECOVERIES). Обнуляется при старте сессии: счётчик относится к
+   файлу/сессии, а не к времени жизни прошивки. */
+static uint32_t g_l1_recoveries;
+
+/* Время обслуживания блоков (Docs/03 §2.4): пик и сумма в мс. Это же закрывает
+   открытый пункт приёмки M1 — «замерного лога пауз CMD13 в репозитории нет»
+   (Docs/05 §3 п.2): измеренное значение печатается в периодическом отчёте
+   [RUN] и в итоговой строке [STOP]. Сумма в uint32 мс: даже 124 часа записи
+   (потолок FAT32 при 1e6 блоков) дают ~4.3e8 мс — влезает с запасом. */
+static uint32_t g_service_max_ms;
+static uint32_t g_service_total_ms;
+/* Служебный признак «WARN о превышении 425 мс уже напечатан» (антифлуд: одна
+   строка на сессию, остальное видно по max в отчётах) */
+static bool g_service_warn_shown;
 
 /* Имя файла текущей сессии (Docs/04 §1.1). Нужна строка при переходе в
    STOPPED: Docs/06 §4 требует печатать имя созданного файла и причину
@@ -766,12 +815,23 @@ static FRESULT open_next_log_file(FIL *fil, char *name_out)
 }
 
 /**
+ * Итог попытки записать один блок. Различать «сбой шины» и «место кончилось»
+ * обязательно: иначе конец места уехал бы в лестницу L1 и закончился кодом 4
+ * вместо штатного STOPPED (Docs/03 §2.5, Docs/06 §3.2).
+ */
+typedef enum {
+    WRITE_OK,     /* FR_OK && bw == 4096 — блок подтверждён картой, tail сдвинут */
+    WRITE_FAILED, /* FR_DISK_ERR и пр. — повтор/лестница L1 уровнем выше */
+    WRITE_FULL    /* FR_OK при bw < btw — место на карте кончилось (Docs/03 §2.5) */
+} write_result_t;
+
+/**
  * Записать ОДИН блок из слота tail на карту (Docs/05 §2.2, находка B5).
  * Вызывается из рабочего цикла RECORDING и из stop_recording() — один и тот же
  * путь для целого и для PARTIAL-блока.
  *
  * Порядок: ring_tail_ptr() -> stamp_block_header() -> f_write РОВНО 4096 байт
- * (Docs/03 §2: 4096 Б = 8 секторов FatFs за один вызов = один
+ * (Docs/03 §2.3: 4096 Б = 8 секторов FatFs за один вызов = один
  * HAL_SD_WriteBlocks_DMA; слот в .d1ram + aligned(4) проходит проверку буфера
  * в lib/FatFs/diskio.c) -> только после подтверждения картой (FR_OK И
  * bw == 4096) ring_advance_tail() (Docs/05 §2.2: пока блок не принят, слот
@@ -781,17 +841,19 @@ static FRESULT open_next_log_file(FIL *fil, char *name_out)
  * блок (680), иначе seal опубликовал неполный блок и его счётчик обязан попасть
  * в заголовок вместо 680 (Docs/04 §3.2 п.3).
  *
- * Возврат: true — блок подтверждён картой, tail сдвинут; false — сбой, tail НЕ
- * двинут, блок остаётся READY и будет переписан (печать — на первом сбое и на
- * смену кода FatFs, антифлуд).
+ * Внутри f_write работает L0 — 3 попытки с abort_recover (Docs/03 §2.6 п.1,
+ * lib/FatFs/diskio.c). Сюда возвращается FR_DISK_ERR, и лестница продолжается
+ * уровнем выше (recover_session()).
  */
-static bool write_ring_block(void)
+static write_result_t write_ring_block(void)
 {
     uint8_t *block_ptr = ring_tail_ptr();
     uint32_t ovr = ring_overflow_count();
+    uint32_t svc_start = HAL_GetTick();
     uint16_t sealed = ring_sealed_samples();
     uint16_t sample_count = RING_SAMPLES_PER_BLOCK;
     uint8_t flags = 0u;
+    uint32_t svc;
     UINT bw = 0u;
     FRESULT wr;
 
@@ -812,19 +874,28 @@ static bool write_ring_block(void)
     bsp_iwdg_feed();
     wr = f_write(&test_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
 
-    if (wr != FR_OK || bw != (UINT)RING_BLOCK_SIZE) {
-        /* Сбой записи: tail НЕ двигаем. Признак конца места — FR_OK при
-           bw < 4096 (в FatFs R0.12c кода FR_DISK_FULL нет, Docs/03 §2.5);
-           штатный переход «конец места -> STOPPED» подключается на этапе D1.6
-           вместе с лестницей Docs/03 §2.6. Печать — на первом сбое и на смену
-           кода: retry без прогресса происходит каждый цикл. */
+    if (wr == FR_OK && bw != (UINT)RING_BLOCK_SIZE) {
+        /* Docs/03 §2.5: FR_OK при bw < btw — это НЕ сбой шины. В FatFs R0.12c
+           нет кода FR_DISK_FULL: create_chain() не смог выделить кластер,
+           f_write прервал цикл (lib/FatFs/ff.c:3655) и вернул FR_OK с недосчитанными
+           байтами. Норматив потребителя: это штатный конец сессии -> STOPPED
+           (Docs/06 §3.2), а НЕ лестница L1: карта жива, повтор ничего не меняет.
+           tail НЕ двигаем: в файл блок не лёг целиком, он остаётся READY и
+           будет учтён seal'ом. */
+        return WRITE_FULL;
+    }
+
+    if (wr != FR_OK) {
+        /* Сбой записи: tail НЕ двигаем, блок остаётся READY. Печать — на первом
+           сбое и на смену кода (антифлуд: retry без прогресса каждый цикл).
+           Лестница: L0 уже отработана внутри disk_write, L1 делает вызывающий. */
         g_write_errors++;
         if (g_write_errors == 1u || wr != g_last_write_fr) {
             bsp_uart_printf("[RUN] ERR: f_write failed (code %u, bytes %u, errors %u)\r\n",
                             (unsigned int)wr, (unsigned int)bw, (unsigned int)g_write_errors);
             g_last_write_fr = wr;
         }
-        return false;
+        return WRITE_FAILED;
     }
 
     ring_advance_tail();
@@ -848,16 +919,112 @@ static bool write_ring_block(void)
         bsp_iwdg_feed();
         wr = f_sync(&test_file);
         if (wr != FR_OK) {
-            /* Сбой сброса FAT/DIR — ошибка записи (Docs/06 §3 код 4). Код 4
-               здесь НЕ ставим: лестница Docs/03 §2.6 — следующий шаг; молчать
-               тоже нельзя — строка с кодом в UART. tail уже сдвинут: данные
-               блока на карте, под вопросом только метаданные этого момента. */
+            /* Сбой сброса FAT/DIR — ошибка записи (Docs/06 §3 код 4). Данные
+               блока на карте, под вопросом только метаданные этого момента.
+               Возврат WRITE_FAILED: лестница §2.6 относится к сбою записи в
+               целом, а f_sync — часть пути записи. Код 4 здесь НЕ ставим
+               сразу: L1 ещё может вернуть карту к жизни. */
             bsp_uart_printf("[RUN] ERR: f_sync failed (%u)\r\n", (unsigned int)wr);
+            g_write_errors++;
         } else {
             bsp_uart_printf("[RUN] Blocks written: %u (synced)\r\n",
                             (unsigned int)g_blocks_written);
         }
     }
+
+    /* Бюджет обслуживания блока (Docs/03 §2.4): CMD13-ожидание + CRC32 +
+       амортизация f_sync, т.е. всё, что блок стоит потребителю. Средняя
+       стоимость обязана быть <= 400 мс, превышение 425 мс (темп производителя)
+       — ошибка задержки, печатается один раз за сессию (остальное видно по max) */
+    svc = HAL_GetTick() - svc_start;
+    if (svc > g_service_max_ms) {
+        g_service_max_ms = svc;
+    }
+    if (g_service_total_ms <= (0xFFFFFFFFu - svc)) {
+        g_service_total_ms += svc;
+    }
+    if (svc > BLOCK_SERVICE_WARN_MS && !g_service_warn_shown) {
+        g_service_warn_shown = true;
+        bsp_uart_printf("[RUN] WARN: block %u service = %u ms > %u ms (Docs/03 §2.4)\r\n",
+                        (unsigned int)(g_blocks_written - 1u), (unsigned int)svc,
+                        (unsigned int)BLOCK_SERVICE_WARN_MS);
+    }
+    if ((g_blocks_written % RUN_LOG_BLOCKS_STEP) == 0u) {
+        bsp_uart_printf("[RUN] Block service: last = %u ms, max = %u ms, avg = %u ms\r\n",
+                        (unsigned int)svc, (unsigned int)g_service_max_ms,
+                        (unsigned int)(g_service_total_ms / g_blocks_written));
+    }
+
+    if (wr != FR_OK) {
+        /* f_sync выше уже напечатан: блоки на карте, метаданные под вопросом */
+        return WRITE_FAILED;
+    }
+
+    return WRITE_OK;
+}
+
+/**
+ * L1 — единственный полный цикл восстановления после сбоя записи
+ * (Docs/03 §2.6 пп.2..4). Исполняется ПОТРЕБИТЕЛЕМ, а не из disk_write:
+ * к этому моменту f_write/f_sync уже вернули FR_DISK_ERR и FatFs к диску не
+ * обращается, поэтому размонтирование безопасно (Docs/03 §2.6 п.6).
+ *
+ * Порядок фиксирован:
+ *   п.2 f_sync + f_close — штатно закрыть FatFs, пока он ещё жив: только этот
+ *       путь сбрасывает грязное окно тома (sync_window(), lib/FatFs/ff.c:883-895)
+ *       и освобождает слот _FS_LOCK (_FS_LOCK = 2 в ffconf.h);
+ *   п.3 f_mount(NULL, "", 0) -> bsp_sdio_reinit() -> f_mount(&fs, "", 1).
+ *       Именно bsp_sdio_reinit(): bsp_sdio_init() имеет идемпотентный guard
+ *       g_sdio_ready и после HAL_SD_MspDeInit() переинициализацией не является;
+ *   п.4 f_open(FA_OPEN_EXISTING | FA_WRITE) того же файла + f_lseek на
+ *       fil.obj.objsize, чтобы продолжить с конца. FA_CREATE_NEW дал бы
+ *       FR_EXIST, FA_CREATE_ALWAYS уничтожил бы сессию (Docs/03 §2.6 п.4).
+ *
+ * Цена: возобновляемся с конца, который ВИДЕН FAT'у, т.е. с момента последнего
+ * успешного f_sync — блоки после него перезаписываются. Это ровно та потеря,
+ * которую задаёт интервал RUN_SYNC_BLOCKS_STEP (Docs/05 §2.2).
+ *
+ * Возврат: true — сессия снова пишется (файл открыт, указатель в конце);
+ * false — карта не ожила, вызывающий обязан остановиться и уйти в код 4
+ * (Docs/03 §2.6 п.5); файл при этом уже закрыт на шаге п.2, поэтому
+ * терминальные f_sync/f_close во втором проходе не нужны.
+ */
+static bool recover_session(void)
+{
+    FRESULT fr;
+
+    bsp_uart_printf("[L1] recovery: close -> re-init card -> remount -> reopen\r\n");
+
+    bsp_iwdg_feed();
+    (void)f_sync(&test_file);
+    (void)f_close(&test_file);
+
+    bsp_iwdg_feed();
+    (void)f_mount(NULL, "", 0u);
+    bsp_sdio_reinit();
+
+    bsp_iwdg_feed();
+    fr = f_mount(&fs, "", 1u);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[L1] ERR: f_mount failed (%u)\r\n", (unsigned int)fr);
+        return false;
+    }
+
+    bsp_iwdg_feed();
+    fr = f_open(&test_file, g_log_name, FA_OPEN_EXISTING | FA_WRITE);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[L1] ERR: f_open failed (%u)\r\n", (unsigned int)fr);
+        return false;
+    }
+
+    fr = f_lseek(&test_file, test_file.obj.objsize);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[L1] ERR: f_lseek failed (%u)\r\n", (unsigned int)fr);
+        (void)f_close(&test_file);
+        return false;
+    }
+
+    bsp_uart_printf("[L1] OK: resuming at byte %lu\r\n", (unsigned long)test_file.obj.objsize);
 
     return true;
 }
@@ -891,6 +1058,10 @@ static bool start_recording(void)
     g_write_errors = 0u;
     g_last_write_fr = FR_OK;
     g_ring_ovr_at_last_advance = ring_overflow_count(); /* 0 после ring_init */
+    g_l1_recoveries = 0u;
+    g_service_max_ms = 0u;
+    g_service_total_ms = 0u;
+    g_service_warn_shown = false;
     g_log_name[0] = '\0';
 
     bsp_iwdg_feed();
@@ -950,13 +1121,23 @@ static void stop_recording(void)
 {
     uint32_t stall = 0u;
     uint32_t ovr_before;
+    write_result_t res;
     FRESULT fr;
 
     while (ring_block_ready()) {
         bsp_iwdg_feed();
-        if (write_ring_block()) {
+        res = write_ring_block();
+
+        if (res == WRITE_OK) {
             stall = 0u;
+        } else if (res == WRITE_FULL) {
+            /* Место кончилось прямо во время дописывания: карта жива, повтор
+               ничего не добавит (Docs/03 §2.5) — закрываемся с тем, что легло */
+            break;
         } else {
+            /* L1 в пути остановки НЕ запускается: остановка обязана быть
+               ограниченной по времени (STOP_DRAIN_MAX_RETRIES), а не
+               превращаться в нескончаемое восстановление карты */
             stall++;
             if (stall >= STOP_DRAIN_MAX_RETRIES) {
                 bsp_uart_printf("[STOP] ERR: card stopped accepting blocks\r\n");
@@ -970,8 +1151,12 @@ static void stop_recording(void)
         stall = 0u;
         while (ring_block_ready()) {
             bsp_iwdg_feed();
-            if (write_ring_block()) {
+            res = write_ring_block();
+
+            if (res == WRITE_OK) {
                 stall = 0u;
+            } else if (res == WRITE_FULL) {
+                break;
             } else {
                 stall++;
                 if (stall >= STOP_DRAIN_MAX_RETRIES) {
@@ -1001,9 +1186,15 @@ static void stop_recording(void)
         bsp_uart_printf("[STOP] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
     }
 
-    bsp_uart_printf("[STOP] LOG file: %s, blocks = %u, write errors = %u, ring dropped = %u\r\n",
+    /* Итог сессии (Docs/06 §4: имя файла, кол-во блоков, переполнения, причина
+       остановки). Время обслуживания блоков — замер бюджета Docs/03 §2.4 и
+       ответ на открытый пункт приёмки M1 («замерного лога пауз CMD13 нет») */
+    bsp_uart_printf("[STOP] LOG file: %s, blocks = %u, write errors = %u, L1 = %u, ring dropped = %u, svc max = %u ms, svc avg = %u ms\r\n",
                     g_log_name, (unsigned int)g_blocks_written, (unsigned int)g_write_errors,
-                    (unsigned int)ring_overflow_count());
+                    (unsigned int)g_l1_recoveries, (unsigned int)ring_overflow_count(),
+                    (unsigned int)g_service_max_ms,
+                    (unsigned int)(g_blocks_written != 0u ? (g_service_total_ms / g_blocks_written)
+                                                          : 0u));
     g_log_name[0] = '\0';
 }
 
@@ -1053,6 +1244,15 @@ int main(void)
        сознательно переполняется: данные там не нужны). Антифлуд записи
        (g_last_write_fr) переехал в write_ring_block(). */
     static uint32_t last_ring_ovr = 0u;
+
+    /* Кормёжка IWDG по реальному прогрессу в RECORDING (Docs/05 §2.3, этап
+       D1.4): единственный признак прогресса — сдвиг tail кольца, то есть рост
+       g_blocks_written (число блоков, подтверждённых картой). Признак «кольцо
+       не полно» из определения ИСКЛЮЧЁН (находка A9): при мёртвом
+       производителе кольцо никогда не наполняется, и кормёжка по такому
+       признаку превратила бы watchdog в бесполезный. */
+    static uint32_t last_progress_blocks = 0u;
+    static uint32_t last_progress_ms = 0u;
 
     bsp_meminit();
 
@@ -1346,11 +1546,17 @@ int main(void)
                        иначе первый же проход RECORDING напечатал бы
                        «ring blocks dropped = 0» */
                     last_ring_ovr = 0u;
+                    /* Отсчёт порога зависания (Docs/05 §2.3) стартует с момента
+                       входа в сессию: g_blocks_written после старта = 0 */
+                    last_progress_blocks = 0u;
+                    last_progress_ms = now;
                 }
             }
             break;
 
-        case STATE_RECORDING:
+        case STATE_RECORDING: {
+            bool session_end = false;
+
             /* PB2 покоится выключен; вспышку 5 мс ставит write_ring_block()
                на каждый подтверждённый картой блок (Docs/06 §1) */
             led_recording_update(now);
@@ -1359,26 +1565,79 @@ int main(void)
                итерацию, включая stamp_block_header() с block_seq =
                g_blocks_written и sample_index = k * 680 (Docs/04 §3) */
             if (ring_block_ready()) {
-                (void)write_ring_block();
+                switch (write_ring_block()) {
+                case WRITE_OK:
+                    break;
+
+                case WRITE_FULL:
+                    /* Docs/03 §2.5, Docs/06 §3.2: FR_OK при bw < btw — место
+                       кончилось. Это НЕ сбой шины и НЕ код ошибки, и в лестницу
+                       L1 оно не идёт: f_write уже вернул FR_OK. Штатный финал:
+                       seal (бит PARTIAL) + f_sync + f_close -> STOPPED */
+                    bsp_uart_printf("[RUN] FULL: card full at block %u\r\n",
+                                    (unsigned int)g_blocks_written);
+                    session_end = true;
+                    break;
+
+                case WRITE_FAILED:
+                default:
+                    /* L0 (3 попытки + abort_recover) исчерпана внутри
+                       disk_write (Docs/03 §2.6 п.1). Теперь L1 уровнем выше —
+                       он имеет право идти только здесь, когда f_write/f_sync
+                       уже вернули ошибку и FatFs к диску не обращается
+                       (Docs/03 §2.6 п.6). Повтор L1 — не более
+                       L1_MAX_RECOVERIES раз (Docs/03 §2.6 п.4), после чего —
+                       остановка записи и код 4 (Docs/03 §2.6 п.5, Docs/06 §3).
+                       Файл закрыт внутри recover_session(), поэтому второй
+                       проход терминальных f_sync/f_close не нужен. */
+                    if (g_l1_recoveries >= L1_MAX_RECOVERIES) {
+                        bsp_uart_printf("[RUN] ERR: card not recovered, L1 = %u, blocks = %u, errors = %u -> code 4\r\n",
+                                        (unsigned int)g_l1_recoveries,
+                                        (unsigned int)g_blocks_written,
+                                        (unsigned int)g_write_errors);
+                        fault_blink_code(4u);
+                    }
+                    if (!recover_session()) {
+                        bsp_uart_printf("[RUN] ERR: L1 failed, blocks = %u, errors = %u -> code 4\r\n",
+                                        (unsigned int)g_blocks_written,
+                                        (unsigned int)g_write_errors);
+                        fault_blink_code(4u);
+                    }
+                    g_l1_recoveries++;
+                    /* Отсчёт порога зависания начинается заново: L1 сам
+                       занимает время (по бюджету Docs/03 §2.4 он влезает в
+                       4.0 с целиком), и кормёжка вернётся, когда tail снова
+                       сдвинется */
+                    last_progress_ms = now;
+                    break;
+                }
             }
 
-            /* Отставание записи от захвата видно по кольцу: сброшенных блоков
-               нет — consumer успевает, есть — карта медленнее профиля
-               (Docs/03 §2.4). Печать — только на изменение счётчика и только
-               здесь: в IDLE/STOPPED переполнение кольца штатно (данные там не
-               нужны) и не должно печататься каждый цикл. */
-            if (ring_overflow_count() != last_ring_ovr) {
-                last_ring_ovr = ring_overflow_count();
-                bsp_uart_printf("[RUN] WARN: ring blocks dropped = %u\r\n",
-                                (unsigned int)last_ring_ovr);
+            if (!session_end) {
+                /* Отставание записи от захвата видно по кольцу: сброшенных
+                   блоков нет — consumer успевает, есть — карта медленнее
+                   профиля (Docs/03 §2.4). Печать — только на изменение
+                   счётчика и только здесь: в IDLE/STOPPED переполнение кольца
+                   штатно (данные там не нужны) и печататься не должно. */
+                if (ring_overflow_count() != last_ring_ovr) {
+                    last_ring_ovr = ring_overflow_count();
+                    bsp_uart_printf("[RUN] WARN: ring blocks dropped = %u\r\n",
+                                    (unsigned int)last_ring_ovr);
+                }
+
+                if (pressed) {
+                    /* Штатная остановка кнопкой (Docs/06 §1.2) */
+                    session_end = true;
+                }
             }
 
-            if (pressed) {
+            if (session_end) {
                 stop_recording();
                 g_state = STATE_STOPPED;
                 led_apply_state(g_state, now);
             }
             break;
+        }
 
         case STATE_STOPPED:
         default:
@@ -1396,18 +1655,37 @@ int main(void)
             break;
         }
 
-        /* Кормление watchdog — в КОНЦЕ итерации (Docs/05 §2.3, аудит M1 W-10):
-           итерация конечна — запуск вычитки не блокируется (SPI1-DMA, ≤252 Б),
-           разбор фреймов живёт в прерывании, f_write обслуживает ОДИН блок
-           4096 Б в бюджет карты (Docs/03 §2.4), а сами циклы ожидания карты
-           кормят watchdog изнутри (diskio.c/wait_card_transfer,
-           bsp_sdio_wait_transfer). В IDLE и STOPPED кормёжка безусловна
-           (Docs/05 §2.3). Живой цикл всегда успевает в таймаут 8.0 с
-           (наихудшие 5.12 с при быстром LSI), зависание — сброс.
-           Ужесточение Docs/05 §2.3 («кормить только при реальном прогрессе»,
-           т.е. по сдвигу tail, порог зависания 4.0 с -> код 4) подключается
-           вместе с лестницей Docs/03 §2.6: без неё прекращение кормёшки
-           означало бы молчаливый IWDG-reset вместо наблюдаемого кода 4. */
-        bsp_iwdg_feed();
+        /* Кормление watchdog (Docs/05 §2.3, этап D1.4).
+           BOOT, IDLE, STOPPED и циклы мигания кодов ошибки — безусловно.
+           RECORDING — ТОЛЬКО при реальном прогрессе: сдвиг tail, то есть рост
+           g_blocks_written. Кормёжка «потому что кольцо не полно» запрещена
+           (находка A9). Циклы ожидания карты (diskio.c/wait_card_transfer,
+           bsp_sdio.c/bsp_sdio_wait_transfer) кормят watchdog и дальше: легальная
+           пауза карты не имеет права сама сбрасывать прошивку, а суммарно ladder
+           по бюджету Docs/03 §2.4 влезает в 3500 мс < 4000 мс порога.
+
+           Если WRITE_HANG_TIMEOUT_MS прошли без сдвига tail — это зависание
+           карты: печать НАБЛЮДАЕМОЙ причины (Docs/06 §3.1: код f_write, число
+           ошибок, застывший tail, счётчик сбоев захвата) и уход в код 4; сам
+           цикл мигания кормит watchdog изнутри (Docs/05 §2.3), так что порядок
+           наблюдаем: 4.0 с (код 4) < 5.12 с (наихудший IWDG) < 6.375 с (потеря
+           данных в кольце). */
+        if (g_state == STATE_RECORDING) {
+            if (g_blocks_written != last_progress_blocks) {
+                last_progress_blocks = g_blocks_written;
+                last_progress_ms = now;
+                bsp_iwdg_feed();
+            } else if ((now - last_progress_ms) >= WRITE_HANG_TIMEOUT_MS) {
+                bsp_uart_printf("[RUN] ERR: no card progress %u ms, tail stuck at block %u, f_write code %u, write errors %u, capture errors %u -> code 4\r\n",
+                                (unsigned int)(now - last_progress_ms),
+                                (unsigned int)g_blocks_written,
+                                (unsigned int)g_last_write_fr,
+                                (unsigned int)g_write_errors,
+                                (unsigned int)bsp_capture_error_count());
+                fault_blink_code(4u);
+            }
+        } else {
+            bsp_iwdg_feed();
+        }
     }
 }

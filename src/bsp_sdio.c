@@ -117,8 +117,12 @@
 #define SDIO_IRQn_PRIORITY 6u
 #define SDIO_DMA_IRQn_PRIORITY 5u
 
-/* Таймаут ожидания конца DMA-транзакции (Docs/03 §2: до 450 мс на блок) */
-#define SDIO_XFER_TIMEOUT_MS 1000u
+/* Отдельной константы таймаута ожидания переноса здесь НЕТ (Docs/03 §2.4,
+   этап D1.4): прежняя SDIO_XFER_TIMEOUT_MS была определена и никем не
+   использовалась, а нормативный бюджет передаёт аргументом вызывающий —
+   diskio.c зовёт bsp_sdio_wait_transfer(DISK_XFER_TIMEOUT_MS). Держать
+   неиспользуемое число, близкое к нормативному, нельзя: оно неминуемо
+   разошлось бы с реальным бюджетом. */
 
 static SD_HandleTypeDef g_hsd;
 static DMA_HandleTypeDef g_hdma_sdio;

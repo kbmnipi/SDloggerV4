@@ -26,14 +26,22 @@
 #define D1_SRAM_START 0x20000000u
 #define D1_SRAM_END 0x20020000u
 
-/* Ожидание конца DMA-транзакции */
-#define DISK_XFER_TIMEOUT_MS 1000u
-/* Docs/03 §2: до 450 мс на блок — карта программирует флеш после DMA */
+/* Ожидание конца DMA-транзакции (Docs/03 §2.4: 550 мс). Перенос 4096 Б на
+   24 МГц занимает ~0.34 мс, поэтому 550 мс — огромный запас. Прежнее значение
+   1000 мс ломало бюджет всего ladder (Docs/03 §2.4): 3 x (1000 + 450) + 500 =
+   4850 мс, то есть лестница сама выводила прибор за порог зависания 4.0 с
+   (Docs/05 §2.3) и провоцировала IWDG-сброс вместо наблюдаемого кода 4. */
+#define DISK_XFER_TIMEOUT_MS 550u
+/* Пауза карты (CMD13 до HAL_SD_CARD_TRANSFER) на ОДИН 4096-байтный блок VLOG
+   (Docs/03 §2.4). Единица — блок VLOG, НЕ сектор 512 Б: прежний код умножал
+   450 мс на число секторов и получал 450 x 8 = 3600 мс на один disk_write */
 #define DISK_CARD_STATE_MS_PER_BLOCK 450u
 /* CTRL_SYNC: бюджет ожидания HAL_SD_CARD_TRANSFER при сбросе окна FatFs
    (Docs/03 §2: программирование до 450 мс на блок; Docs/05 §2: f_sync/f_close) */
 #define DISK_SYNC_TIMEOUT_MS 500u
-/* L0: число попыток одной блочной записи до Abort + re-init (Docs/03 §2) */
+/* L0: число попыток одной блочной записи до возврата ошибки (Docs/03 §2.6 п.1).
+   Переинициализация карты (L1) отсюда ВЫНЕСЕНА на этапе D1.4: см. disk_write()
+   ниже и Docs/03 §2.6 п.6 */
 #define DISK_WRITE_RETRY_COUNT 3u
 
 static bool buf_is_dmable(const void *buf, uint32_t bytes)
@@ -63,9 +71,17 @@ static bool buf_is_dmable(const void *buf, uint32_t bytes)
     return (last <= D1_SRAM_END);
 }
 
-static bool wait_card_transfer(SD_HandleTypeDef *hsd, uint32_t blocks)
+/**
+ * CMD13 до HAL_SD_CARD_TRANSFER (Docs/03 §2.4). Бюджет считается на один
+ * 4096-байтный блок VLOG, а не на сектор 512 Б: `bytes` округляется вверх до
+ * блоков VLOG (наш вызов — ровно 8 секторов = 4096 Б = один бюджет 450 мс).
+ * Округление вверх, а не вниз: если FatFs когда-нибудь разрежет запись на
+ * части, бюджет не должен оказаться занижен.
+ */
+static bool wait_card_transfer(SD_HandleTypeDef *hsd, uint32_t bytes)
 {
-    uint32_t timeout = DISK_CARD_STATE_MS_PER_BLOCK * blocks;
+    uint32_t vlog_blocks = (bytes + BSP_SDIO_BLOCK_BYTES - 1u) / BSP_SDIO_BLOCK_BYTES;
+    uint32_t timeout = DISK_CARD_STATE_MS_PER_BLOCK * vlog_blocks;
     uint32_t start = HAL_GetTick();
 
     while (HAL_SD_GetCardState(hsd) != HAL_SD_CARD_TRANSFER) {
@@ -169,8 +185,9 @@ static DRESULT sd_write_once(SD_HandleTypeDef *hsd, const BYTE *buff, DWORD sect
     }
 
     /* Docs/03 §2: DMA закончен, когда данные ушли в буфер карты — сама карта
-       ещё может программировать флеш (CMD13 до HAL_SD_CARD_TRANSFER) */
-    if (!wait_card_transfer(hsd, (uint32_t)count)) {
+       ещё может программировать флеш (CMD13 до HAL_SD_CARD_TRANSFER). Бюджет —
+       на 4096-байтный блок VLOG (Docs/03 §2.4), поэтому передаём объём в байтах */
+    if (!wait_card_transfer(hsd, (uint32_t)count * 512u)) {
         (void)bsp_sdio_abort_recover();
         return RES_ERROR;
     }
@@ -198,25 +215,32 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count)
 
     hsd = bsp_sdio_handle();
 
-    /* L0 (Docs/03 §2): три попытки DMA-записи с ожиданием CMD13 */
+    /* L0 (Docs/03 §2.6 п.1): три попытки DMA-записи с ожиданием CMD13.
+       Требование «перед повтором обязателен bsp_sdio_abort_recover()»
+       выполняется инвариантом sd_write_once(): ЛЮБАЯ неудачная попытка уже
+       сорвала транзакцию и перепривязала DMA-поток (при сбое
+       HAL_SD_WriteBlocks_DMA() — напрямую, при таймауте wait_card_transfer() —
+       напрямую, при сбое bsp_sdio_wait_transfer() — внутри него). Поэтому
+       каждая следующая попытка стартует с восстановленной обвязкой, а второй
+       abort_recover() только повторно прогнал бы HAL_SD_MspInit() по уже
+       READY-потоку (аудит M1, W-15). */
     for (uint32_t attempt = 0u; attempt < DISK_WRITE_RETRY_COUNT; attempt++) {
         if (sd_write_once(hsd, buff, sector, count) == RES_OK) {
             return RES_OK;
         }
     }
 
-    /* Все попытки исчерпаны. Повторный abort НЕ нужен (аудит M1, W-15):
-       каждая неудачная sd_write_once() уже сорвала транзакцию и перепривязала
-       DMA-поток — при сбое HAL_SD_WriteBlocks_DMA() и при таймауте
-       wait_card_transfer() напрямую (bsp_sdio_abort_recover), при сбое
-       bsp_sdio_wait_transfer() — внутри него. Второй abort_recover() только
-       повторно прогнал бы HAL_SD_MspInit() по уже READY-потоку.
-       Далее L1 (Docs/03 §2) — полный перезапуск инициализации карты через
-       bsp_sdio_reinit(), который начинается с HAL_SD_DeInit(). Вызов
-       bsp_sdio_init() «напрямую» ничего не делал: идемпотентный guard
-       g_sdio_ready возвращал true сразу, и «переинициализация» была пустой */
-    bsp_sdio_reinit();
-
+    /* L1 ЗДЕСЬ НЕ ВЫПОЛНЯЕТСЯ (Docs/03 §2.6 п.6, этап D1.4).
+       Шаги L1 (f_sync/f_close -> f_mount(NULL) -> bsp_sdio_reinit() ->
+       f_mount -> f_open(FA_OPEN_EXISTING) + f_lseek) не имеют права идти из
+       живой операции FatFs: пока disk_write не вернулся, FatFs держит окно
+       win[] и состояние FATFS, а размонтирование обнуляет fs->fs_type
+       (lib/FatFs/ff.c:3285) — всё, что осталось в FatFs, перестаёт быть
+       валидным. Прежний вызов bsp_sdio_reinit() прямо отсюда (бывш. :218)
+       нарушал этот запрет; L1 исполняет потребитель — recover_session() в
+       src/main.c, после того как f_write/f_sync вернули FR_DISK_ERR и FatFs
+       к диску больше не обращается. Сюда, в disk_write, возвращается
+       RES_ERROR -> FR_DISK_ERR, и лестница продолжается уровнем выше. */
     return RES_ERROR;
 }
 
