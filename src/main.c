@@ -35,8 +35,9 @@
  * распространяется): TEST.BIN открывается на
  * FA_CREATE_ALWAYS|FA_WRITE, в него пишется ОДИН блок 4096 байт из D1 SRAM
  * (16 байт заголовка заполнены 0xAA, далее сквозной счётчик), далее f_sync +
- * f_close, 4 быстрые вспышки PB2. После теста запускается цикл захвата
- * датчика (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
+ * f_close, 4 быстрые вспышки PB2. После теста — переход в IDLE (см. машину
+ * состояний ниже), а цикл захвата датчика работает во всех состояниях
+ * (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
  *   INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(spi_rx_buf):
  *   Quiesce -> FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX;
  *   разбор фреймов и складывание в кольцо — В прерывании завершения DMA
@@ -44,53 +45,68 @@
  *   обслуживает consumer-запись на карту (D1.3, ниже).
  * Этот цикл так же удерживает весь путь захвата от линкерского --gc-sections.
  *
- * D1.3 потребитель (Docs/05 §2.2, находка B5): после теста открывается файл
- * сессии, имя которого подбирает open_next_log_file() одним проходом корневого
- * каталога (f_opendir + f_readdir, минимум свободного LOG_%04u.BIN,
- * FA_CREATE_NEW | FA_WRITE — Docs/04 §1.1). Свободных имён нет → в UART строка
- * NO_NAME, сессия не начинается, прибор остаётся в IDLE-сердцебиении 2.5 с
- * (Docs/06 §3.2). Цикл потребителя работает в while(1) (этап D1.3):
- * ring_block_ready() -> f_write ровно 4096 Б из слота ring_buf[tail] ->
- * подтверждение картой (FR_OK и bw == 4096) -> ring_advance_tail(); сбой
- * записи tail НЕ двигает (блок остаётся READY и переписывается), f_sync раз в
- * RUN_SYNC_BLOCKS_STEP блоков, UART-отчёт раз в RUN_LOG_BLOCKS_STEP блоков.
-  * M2 закрыл контейнер (Docs/04 §1.2/§2/§3): заголовок файла VLOG — 4096 Б
-  * (64 Б структуры + hdr_crc32) пишется и f_sync-ится сразу после f_open, до
-  * первого блока данных; каждый блок получает 16-байтный заголовок
-  * (block_seq, sample_index, sample_count, flags, temp_i8, crc32_payload).
-  * Ещё НЕ делаются (следующие шаги): конец места (FR_OK при bw < 4096 ->
-  * STOPPED + PARTIAL, Docs/05 §1), лестница ошибок записи (Docs/03 §2.6),
-  * флаги SENSOR_OVR/PARTIAL/VDD_LOW и реальная temp_i8 (Docs/04 §3.1, §3).
+ * D1.3 потребитель (Docs/05 §2.2, находка B5) живёт в while(1) и собран в
+ * функцию write_ring_block(): ring_block_ready() -> f_write ровно 4096 Б из
+ * слота ring_buf[tail] -> подтверждение картой (FR_OK и bw == 4096) ->
+ * ring_advance_tail(); сбой записи tail НЕ двигает (блок остаётся READY и
+ * переписывается), f_sync раз в RUN_SYNC_BLOCKS_STEP блоков, UART-отчёт раз в
+ * RUN_LOG_BLOCKS_STEP блоков. Файл сессии открывается НЕ на BOOT, а по нажатию
+ * кнопки (старт сессии), имя подбирает open_next_log_file() одним проходом
+ * корневого каталога (Docs/04 §1.1).
+ * M2 закрыл контейнер (Docs/04 §1.2/§2/§3): заголовок файла VLOG — 4096 Б
+ * (64 Б структуры + hdr_crc32) собирается build_file_header() на BOOT один раз
+ * (состав заголовка фиксирован профилем датчика) и пишется с f_sync сразу после
+ * f_open сессии, до первого блока данных; каждый блок получает 16-байтный
+ * заголовок (block_seq, sample_index, sample_count, flags, temp_i8,
+ * crc32_payload).
+ * M2 закрыл машину состояний (Docs/05 §1, Docs/06 §1/§1.2): см. ниже.
+ * Ещё НЕ делаются (следующие шаги): конец места (FR_OK при bw < 4096 ->
+ * STOPPED + PARTIAL, Docs/05 §1) и извлечение карты (PA8) — D1.6, лестница
+ * ошибок записи (Docs/03 §2.6) — D1.4, флаги SENSOR_OVR/VDD_LOW и реальная
+ * temp_i8 (Docs/04 §3.1, §3).
+ *
+ * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
+ *   BOOT      — самодиагностика и настольный тест пути записи, ниже;
+ *               в конце BOOT: build_file_header() + button_init() -> IDLE.
+ *   IDLE      — PB2 вспышка 50 мс раз в 2.5 с; на SD не пишем; захват датчика
+ *               продолжается (FIFO вычитается, чтобы датчик не переполнялся),
+ *               данные в кольце просто выбрасываются: ring_init() при старте.
+ *   RECORDING — нажатие PC13 открыло новый LOG_%04u.BIN, заголовок VLOG
+ *               записан и f_sync-нут, block_seq = 0, sample_index = 0;
+ *               потребитель пишет блоки; PB2 покоится ВЫКЛЮЧЕН и вспыхивает
+ *               5 мс на каждый подтверждённый картой блок (решение владельца —
+ *               отменило прежнюю норму «LED выключен в RECORDING», Docs/06 §1);
+ *               нажатие PC13 -> stop_recording().
+ *   STOPPED   — ring_seal_partial() (бит PARTIAL), остаток кольца дописан,
+ *               f_sync + f_close; PB2 горит ПОСТОЯННО; нажатие PC13 -> IDLE
+ *               (следующее нажатие начнёт новую сессию с новым именем файла).
+ * Кнопка опрашивается button_pressed() (src/bsp_button.c) антидребезгом 30 мс,
+ * одно событие на физическое нажатие (Docs/05 §1).
  *
  * Индикация (Docs/06_error.md):
- *   карта смонтирована  -> 3 быстрые вспышки PB2
- *   тест записи пройден  -> 4 быстрые вспышки PB2, затем остановка
  *   код 1 (1 вспышка/3 с) -> нет ответа от акселерометра либо сбой SPI1/DMA2
  *                             на этапе инициализации (BOOT)
  *   код 2 (2 вспышки/3 с) -> сбой BOOT по карте: SDIO не поднялся либо f_mount
  *                             с ошибкой (Docs/06 §2 п.2, §3)
  *   код 4 (4 вспышки/3 с) -> сбой записи во время работы: f_write, f_sync или
  *                             f_close вернули ошибку (Docs/06 §3, код 4)
- *
- *   ВНИМАНИЕ: «4 быстрые вспышки» (успех настольного теста, 100 мс вспышка/пауза)
- *   и «код 4» (4 вспышки по 200 мс + пауза до конца цикла 3 с) различаются только
- *   таймингом. Когда придёт контейнер VLOG, рисунок успеха обязан быть переделан,
- *   чтобы четыре вспышки нельзя было принять за ошибку записи.
+ *   штатные рисунки IDLE/RECORDING/STOPPED — см. машину состояний выше;
+ *   служебный рисунок «PB2 переключается на каждый принятый DMA-пакет» УБРАН:
+ *   он ломал сердцебиение IDLE, постоянный свет STOPPED и смысл вспышки на
+ *   блок в RECORDING (Docs/06 §1.1). Вспышки «карта смонтирована» (3) и
+ *   «тест записи пройден» (4) остались как настольные до этапа D1.6.
  *
  * Сбой вычитки в рабочем цикле (аудит M1, BUG-5) НЕ переводит сессию в код 1:
  * транзакция потеряна локально, FIFO датчика на месте. Такой случай поднимает
  * bsp_capture_error_count() и печатается строкой "[RUN] ERR: capture errors",
  * ТОЛЬКО на изменение счётчика и с кодом bsp_capture_last_error()
  * (расшифровка кодов — bsp_capture.h), захват продолжается.
- *
- * Контейнер VLOG (заголовок файла, block_seq/CRC32 блоков) подключён на M2;
- * кнопка PC13 и машина состояний IDLE/RECORDING/STOPPED сознательно НЕ
- * подключаются (этап D1.4/M2, Docs/05 §1).
  */
 
 #include "stm32f4xx_hal.h"
 
 #include "drv_bmi160.h"
+#include "bsp_button.h"
 #include "bsp_capture.h"
 #include "bsp_iwdg.h"
 #include "bsp_sdio.h"
@@ -103,6 +119,13 @@
 
 #define LED_PORT GPIOB
 #define LED_PIN GPIO_PIN_2
+
+/* --- машина состояний (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2) --- */
+typedef enum {
+    STATE_IDLE,      /* ожидание нажатия PC13: PB2 50 мс раз в 2.5 с */
+    STATE_RECORDING, /* сессия открыта: блоки пишутся на карту */
+    STATE_STOPPED    /* файл закрыт: PB2 горит постоянно */
+} app_state_t;
 
 /* Docs/06_error.md §3: N вспышек по 200 мс горит / 200 мс пауза, затем длинная
    пауза до конца цикла в 3 с */
@@ -119,11 +142,15 @@
    обязана продолжаться бесконечно. */
 #define IWDG_BLINK_CHUNK_MS 500u
 
-/* IDLE-сердцебиение (Docs/05 §1: PB2 коротко мигает раз в 2.5 с). Нужно только
-   пути «нет свободного имени файла» (Docs/04 §1.1, Docs/06 §3.2): отдельного
-   LED-кода для него нет, прибор остаётся в IDLE. */
-#define IDLE_HEARTBEAT_ON_MS 100u
-#define IDLE_HEARTBEAT_OFF_MS 2400u /* 100 + 2400 = цикл 2.5 с (Docs/05 §1) */
+/* IDLE: PB2 короткая вспышка 50 мс раз в 2.5 с (Docs/06 §1, строка IDLE).
+   Цикл — период между началами вспышек, горит ровно IDLE_LED_ON_MS. */
+#define IDLE_LED_ON_MS 50u
+#define IDLE_LED_CYCLE_MS 2500u /* Docs/06 §1: «раз в 2.5 секунды» */
+
+/* RECORDING: PB2 покоится выключен, вспыхивает RECORD_LED_FLASH_MS на каждый
+   блок, подтверждённый картой ( Docs/06 §1, решение владельца 2026-11-30 —
+   отменило норму «полностью выключен»: вспышка = признак живого потока) */
+#define RECORD_LED_FLASH_MS 5u
 
 /* Быстрые вспышки подтверждения: карта смонтирована / тест записи пройден */
 #define MOUNT_OK_FLASHES 3u
@@ -171,6 +198,13 @@
    Docs/04 §1.3). Независим от RUN_SYNC_BLOCKS_STEP: отчёт дешевле сброса FAT */
 #define RUN_LOG_BLOCKS_STEP 100u
 
+/* Сколько раз подряд остановка (stop_recording) обязан переписать блок, который
+   карта не принимает, прежде чем признать это и закрыть файл. Лестница ошибок
+   записи Docs/03 §2.6 собирается на этапе D1.4; без неё бесконечный retry в
+   пути «кнопка нажата» означал бы, что прибор зависает на остановке вместо
+   STOPPED, а молча бросить незаписанный блок нельзя (запрет тихих потерь). */
+#define STOP_DRAIN_MAX_RETRIES 3u
+
 /* --- контейнер VLOG (M2 / D1.5, Docs/04 §2) ---
    Заголовок файла: 64 байта полезной структуры + нули до конца 4096 Б.
    Смещения полей — строго таблица Docs/04 §2. Все многобайтовые поля —
@@ -209,6 +243,7 @@
 #define VLOG_SAMPLE_COUNT_OFF 0x08u     /* u16: 680 для целых блоков */
 #define VLOG_FLAGS_OFF 0x0Au            /* u8: биты 3..0, резерв 7..4 обязан быть 0 */
 #define VLOG_FLAG_OVERFLOW 0x01u        /* бит 0: блоки, сброшенные кольцом (§3.1) */
+#define VLOG_FLAG_PARTIAL 0x04u         /* бит 2: неполный последний блок (§3.1, seal) */
 #define VLOG_TEMP_I8_OFF 0x0Bu          /* i8: температура датчика в °C, точность ±1 °C */
 #define VLOG_BLOCK_CRC_OFF 0x0Cu        /* u32: CRC32 от байт 0x10..0xFFF (§3.2) */
 #define VLOG_PAYLOAD_SIZE (RING_BLOCK_SIZE - RING_HEADER_SIZE) /* 4080 Б */
@@ -270,6 +305,29 @@ static uint32_t g_write_errors;
    блоки, флаг обязан попасть в СЛЕДУЮЩИЙ публикуемый блок, а не молчать.
    Это НЕ DMA-контекст: обычная .bss (Docs/01 §5). */
 static uint32_t g_ring_ovr_at_last_advance;
+
+/* Последний код FatFs сбойной записи (антифлуд UART): сравнение «изменился ли
+   код» живёт в write_ring_block(), которую вызывают и рабочий цикл RECORDING,
+   и остановка сессии, — поэтому счётчик файл-области, не локальный static. */
+static FRESULT g_last_write_fr;
+
+/* Имя файла текущей сессии (Docs/04 §1.1). Нужна строка при переходе в
+   STOPPED: Docs/06 §4 требует печатать имя созданного файла и причину
+   остановки. Пустая строка («\0») — сессии нет. */
+static char g_log_name[LOG_NAME_BUFFER_SIZE];
+
+/* Текущее состояние машины (Docs/05 §1). Файл-область, потому что его читают
+   ветки главного цикла и пишет обработчик нажатия кнопки. */
+static app_state_t g_state;
+
+/* Текущий уровень PB2 (true — горит) и дедлайн, когда вспышка обязана
+   погаснуть. HAL_GPIO_ReadPin на выход использовать не хочется: состояние
+   LED держим явно. HAL_GetTick() за 49.7 суток (32 бит) не переносится:
+   сессия длится 1..2 часа (Docs/04 §1.3), wrap не обрабатывается. */
+static bool g_led_on;
+static uint32_t g_led_off_ms;
+/* Момент начала последней IDLE-вспышки: период 2.5 с (Docs/06 §1) */
+static uint32_t g_idle_blink_ms;
 
 /* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
    D1 SRAM, выравнивание 4 (Docs/01 §5) */
@@ -476,32 +534,35 @@ static void build_file_header(void)
 }
 
 /**
- * Заполнить 16-байтный заголовок блока (Docs/04 §3).
- *   block_seq      — счётчик целых блоков, первый блок данных = 0;
- *   sample_index   — номинальная позиция в сетке ODR (находка A19). На этом
- *                    этапе потерь нет, поэтому строго k * 680; когда
- *                    производитель начнёт учитывать потерянные сэмплы, шаг
- *                    становится 1 + lost (правило §3: lost >= 0);
- *   sample_count   — 680: consumer пишет только целые, полностью
- *                    опубликованные блоки кольца; неполный хвост (PARTIAL) —
- *                    ring_seal_partial();
- *   flags          — бит 0 OVERFLOW: кольцо сообщило о сброшенном блоке после
- *                    последнего сдвига tail -> флаг идёт в СЛЕДУЮЩИЙ
- *                    публикуемый блок (Docs/04 §3.1); биты 1..3 — на своих
- *                    этапах (см. define VLOG_FLAGS_OFF выше);
- *   temp_i8        — 23 °C, временное значение (реальный пересчёт температуры
- *                    датчика — Docs/02 §5, bsp_capture его ещё не передаёт);
- *   crc32_payload  — CRC32 от 4080 байт нагрузки 0x10..0xFFF, заголовок CRC
- *                    не покрыт (решение §3.2 — не расширять).
- * Порядок фиксирован: поля заголовка -> CRC по нагрузке -> crc32_payload.
- * Стоимость: 4080 байт ~ 0.15..0.3 мс на 84 МГц, в бюджет блока (Docs/03 §2.4)
- * входит; f_write идёт сразу после и получает слот в неизменном виде.
- */
-static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint8_t flags)
+  * Заполнить 16-байтный заголовок блока (Docs/04 §3).
+  *   block_seq      — счётчик целых блоков, первый блок данных = 0;
+  *   sample_index   — номинальная позиция в сетке ODR (находка A19). На этом
+  *                    этапе потерь нет, поэтому строго k * 680; когда
+  *                    производитель начнёт учитывать потерянные сэмплы, шаг
+  *                    становится 1 + lost (правило §3: lost >= 0);
+  *   sample_count   — 680 для целого блока; 1..679 для PARTIAL-блока, который
+  *                    опубликовал ring_seal_partial(). Значение передаётся
+  *                    ЯВНО (из ring_sealed_samples()), иначе stamp затёр бы
+  *                    счётчик seal'а и нарушил проверку Docs/04 §3.2 п.3;
+  *   flags          — бит 0 OVERFLOW: кольцо сообщило о сброшенном блоке после
+  *                    последнего сдвига tail -> флаг идёт в СЛЕДУЮЩИЙ
+  *                    публикуемый блок (Docs/04 §3.1); бит 2 PARTIAL — seal
+  *                    (Docs/04 §3.1); биты 1, 3 — на своих этапах
+  *                    (см. define VLOG_FLAGS_OFF выше);
+  *   temp_i8        — 23 °C, временное значение (реальный пересчёт температуры
+  *                    датчика — Docs/02 §5, bsp_capture его ещё не передаёт);
+  *   crc32_payload  — CRC32 от 4080 байт нагрузки 0x10..0xFFF, заголовок CRC
+  *                    не покрыт (решение §3.2 — не расширять).
+  * Порядок фиксирован: поля заголовка -> CRC по нагрузке -> crc32_payload.
+  * Стоимость: 4080 байт ~ 0.15..0.3 мс на 84 МГц, в бюджет блока (Docs/03 §2.4)
+  * входит; f_write идёт сразу после и получает слот в неизменном виде.
+  */
+static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint16_t sample_count,
+                               uint8_t flags)
 {
     vlog_put_u32(&block[VLOG_BLOCK_SEQ_OFF], block_seq);
     vlog_put_u32(&block[VLOG_SAMPLE_INDEX_OFF], block_seq * RING_SAMPLES_PER_BLOCK);
-    vlog_put_u16(&block[VLOG_SAMPLE_COUNT_OFF], RING_SAMPLES_PER_BLOCK);
+    vlog_put_u16(&block[VLOG_SAMPLE_COUNT_OFF], sample_count);
     block[VLOG_FLAGS_OFF] = flags;
     block[VLOG_TEMP_I8_OFF] = (uint8_t)VLOG_TEMP_I8_DUMMY;
 
@@ -513,20 +574,70 @@ static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint8_t flags
 }
 
 /**
- * IDLE-сердцебиение: PB2 коротко мигает раз в 2.5 с (Docs/05 §1), кормёжка
- * IWDG безусловна (Docs/05 §2.3: в IDLE watchdog кормится всегда).
- * Применяется только путём «свободных имён LOG_%04u.BIN нет»: сессия не
- * начинается, отдельного кода LED для этого случая нет (Docs/06 §3.2).
+ * Включить/погасить PB2 (Active HIGH, Docs/01 §2) и запомнить его состояние.
+ * Состояние держится явно: читать IDROutput-пин сравнением с HAL-состоянием
+ * неудобно, а решение «погасить по дедлайну» обязан видеть главный цикл.
  */
-static void idle_heartbeat_forever(void)
+static void led_write(bool on)
 {
-    while (1) {
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET);
-        HAL_Delay(IDLE_HEARTBEAT_ON_MS);
-        HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
-        HAL_Delay(IDLE_HEARTBEAT_OFF_MS);
-        bsp_iwdg_feed();
+    HAL_GPIO_WritePin(LED_PORT, LED_PIN, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    g_led_on = on;
+}
+
+/**
+ * IDLE: PB2 короткая вспышка 50 мс раз в 2.5 с (Docs/06 §1, строка IDLE).
+ * Неблокирующе: один проход = одно решение, главный цикл продолжает опрашивать
+ * кнопку и обслуживать захват. Ветки if/else исключают «вспышка и гашение в
+ * одном проходе»: новый цикл стартует с обновлением g_idle_blink_ms.
+ */
+static void led_idle_update(uint32_t now)
+{
+    if (g_led_on) {
+        if ((now - g_idle_blink_ms) >= IDLE_LED_ON_MS) {
+            led_write(false);
+        }
+    } else if ((now - g_idle_blink_ms) >= IDLE_LED_CYCLE_MS) {
+        g_idle_blink_ms = now;
+        led_write(true);
     }
+}
+
+/**
+ * RECORDING: PB2 покоится ВЫКЛЮЧЕН, вспыхивает RECORD_LED_FLASH_MS на каждый
+ * блок, подтверждённый картой (Docs/06 §1 — вспышку ставит write_ring_block()).
+ * Здесь вспышка только гасится по дедлайну.
+ */
+static void led_recording_update(uint32_t now)
+{
+    if (g_led_on && now >= g_led_off_ms) {
+        led_write(false);
+    }
+}
+
+/** Вспышка подтверждения блока в RECORDING (Docs/06 §1). */
+static void led_record_flash(uint32_t now)
+{
+    led_write(true);
+    g_led_off_ms = now + RECORD_LED_FLASH_MS;
+}
+
+/**
+ * Базовый рисунок PB2 для входа в состояние (Docs/06 §1):
+ *   STOPPED   — горит постоянно;
+ *   RECORDING — погашен (вспышки добавляет write_ring_block);
+ *   IDLE      — погашен, фаза вспышки выставлена так, что первая вспышка
+ *               происходит сразу при входе в состояние.
+ */
+static void led_apply_state(app_state_t state, uint32_t now)
+{
+    if (state == STATE_STOPPED) {
+        led_write(true);
+        return;
+    }
+
+    led_write(false);
+    /* Разница беззнаковая и перенос не важна: (now - (now - CYCLE)) == CYCLE */
+    g_idle_blink_ms = (state == STATE_IDLE) ? (now - IDLE_LED_CYCLE_MS) : now;
 }
 
 /**
@@ -655,6 +766,248 @@ static FRESULT open_next_log_file(FIL *fil, char *name_out)
 }
 
 /**
+ * Записать ОДИН блок из слота tail на карту (Docs/05 §2.2, находка B5).
+ * Вызывается из рабочего цикла RECORDING и из stop_recording() — один и тот же
+ * путь для целого и для PARTIAL-блока.
+ *
+ * Порядок: ring_tail_ptr() -> stamp_block_header() -> f_write РОВНО 4096 байт
+ * (Docs/03 §2: 4096 Б = 8 секторов FatFs за один вызов = один
+ * HAL_SD_WriteBlocks_DMA; слот в .d1ram + aligned(4) проходит проверку буфера
+ * в lib/FatFs/diskio.c) -> только после подтверждения картой (FR_OK И
+ * bw == 4096) ring_advance_tail() (Docs/05 §2.2: пока блок не принят, слот
+ * обязан оставаться READY, иначе он был бы молча перезаписан производителем).
+ *
+ * sample_count/бит PARTIAL берутся из ring_sealed_samples(): 0 — обычный целый
+ * блок (680), иначе seal опубликовал неполный блок и его счётчик обязан попасть
+ * в заголовок вместо 680 (Docs/04 §3.2 п.3).
+ *
+ * Возврат: true — блок подтверждён картой, tail сдвинут; false — сбой, tail НЕ
+ * двинут, блок остаётся READY и будет переписан (печать — на первом сбое и на
+ * смену кода FatFs, антифлуд).
+ */
+static bool write_ring_block(void)
+{
+    uint8_t *block_ptr = ring_tail_ptr();
+    uint32_t ovr = ring_overflow_count();
+    uint16_t sealed = ring_sealed_samples();
+    uint16_t sample_count = RING_SAMPLES_PER_BLOCK;
+    uint8_t flags = 0u;
+    UINT bw = 0u;
+    FRESULT wr;
+
+    /* Docs/04 §3.1 бит 0: кольцо сбросило блок после последнего подтверждения
+       записи -> OVERFLOW в этот (следующий) блок */
+    if (ovr != g_ring_ovr_at_last_advance) {
+        flags |= VLOG_FLAG_OVERFLOW;
+    }
+
+    /* Docs/04 §3.1 бит 2: слот tail — опубликованный seal'ом PARTIAL-блок */
+    if (sealed != 0u) {
+        sample_count = sealed;
+        flags |= VLOG_FLAG_PARTIAL;
+    }
+
+    stamp_block_header(block_ptr, g_blocks_written, sample_count, flags);
+
+    bsp_iwdg_feed();
+    wr = f_write(&test_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
+
+    if (wr != FR_OK || bw != (UINT)RING_BLOCK_SIZE) {
+        /* Сбой записи: tail НЕ двигаем. Признак конца места — FR_OK при
+           bw < 4096 (в FatFs R0.12c кода FR_DISK_FULL нет, Docs/03 §2.5);
+           штатный переход «конец места -> STOPPED» подключается на этапе D1.6
+           вместе с лестницей Docs/03 §2.6. Печать — на первом сбое и на смену
+           кода: retry без прогресса происходит каждый цикл. */
+        g_write_errors++;
+        if (g_write_errors == 1u || wr != g_last_write_fr) {
+            bsp_uart_printf("[RUN] ERR: f_write failed (code %u, bytes %u, errors %u)\r\n",
+                            (unsigned int)wr, (unsigned int)bw, (unsigned int)g_write_errors);
+            g_last_write_fr = wr;
+        }
+        return false;
+    }
+
+    ring_advance_tail();
+    g_blocks_written++;
+    /* Флаг OVERFLOW отдан этому блоку: снимок счётчика переносится на момент
+       подтверждения записи (следующий блок стартует с 0 по бит 0) */
+    g_ring_ovr_at_last_advance = ovr;
+
+    /* PB2: вспышка на подтверждённый блок (Docs/06 §1, RECORDING) */
+    led_record_flash(HAL_GetTick());
+
+    if ((g_blocks_written % RUN_LOG_BLOCKS_STEP) == 0u) {
+        bsp_uart_printf("[RUN] Blocks written: %u\r\n", (unsigned int)g_blocks_written);
+    }
+
+    /* f_sync раз в 64 блока (~27.2 с при полной скорости): после обрыва
+       питания по имени файла доступны блоки только до последнего f_sync,
+       поэтому интервал — объём допустимой потери, а не косметика
+       (Docs/05 §2.2). f_sync на каждом блоке запрещён: он убивает скорость. */
+    if ((g_blocks_written % RUN_SYNC_BLOCKS_STEP) == 0u) {
+        bsp_iwdg_feed();
+        wr = f_sync(&test_file);
+        if (wr != FR_OK) {
+            /* Сбой сброса FAT/DIR — ошибка записи (Docs/06 §3 код 4). Код 4
+               здесь НЕ ставим: лестница Docs/03 §2.6 — следующий шаг; молчать
+               тоже нельзя — строка с кодом в UART. tail уже сдвинут: данные
+               блока на карте, под вопросом только метаданные этого момента. */
+            bsp_uart_printf("[RUN] ERR: f_sync failed (%u)\r\n", (unsigned int)wr);
+        } else {
+            bsp_uart_printf("[RUN] Blocks written: %u (synced)\r\n",
+                            (unsigned int)g_blocks_written);
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Начать новую сессию — нажатие PC13 в STATE_IDLE (Docs/06 §1.2, Docs/05 §1).
+ *
+ * Кольцо обнуляется ПЕРЕД стартом: в IDLE захват продолжал вычитку FIFO, и в
+ * кольце лежит мусор «до нажатия», который в файл сессии попасть не имеет
+ * права (задача: данные в IDLE сбрасываются). Обнуление — под __disable_irq(),
+ * иначе ISR-производитель может двигать head/current_block_samples вразрез.
+ *
+ * Файл сессии — НОВЫЙ LOG_%04u.BIN (Docs/04 §1.1), заголовок VLOG пишется и
+ * f_sync-ится до первого блока данных (Docs/04 §1.2).
+ *
+ * Возврат: true — сессия открыта, вызывающий переходит в RECORDING;
+ * false — сессия НЕ начата (свободных имён нет либо f_open отклонил), прибор
+ * остаётся в IDLE: состояние и строка в UART, отдельного LED-кода нет
+ * (Docs/06 §3.2).
+ */
+static bool start_recording(void)
+{
+    FRESULT fr;
+    UINT bw = 0u;
+
+    __disable_irq();
+    ring_init();
+    __enable_irq();
+
+    g_blocks_written = 0u;
+    g_write_errors = 0u;
+    g_last_write_fr = FR_OK;
+    g_ring_ovr_at_last_advance = ring_overflow_count(); /* 0 после ring_init */
+    g_log_name[0] = '\0';
+
+    bsp_iwdg_feed();
+    fr = open_next_log_file(&test_file, g_log_name);
+    if (fr == FR_NO_FILE) {
+        /* Docs/06 §3.2: все 9999 имён заняты — сессия не начинается, остаёмся
+           в IDLE, отдельного LED-кода нет */
+        bsp_uart_printf("[REC] NO_NAME\r\n");
+        return false;
+    }
+    if (fr != FR_OK) {
+        bsp_uart_printf("[REC] ERR: f_open failed (%u)\r\n", (unsigned int)fr);
+        return false;
+    }
+
+    /* Заголовок файла VLOG до первого блока данных (Docs/04 §1.2): без него
+       часы CRC-валидных блоков нечитаемы (Docs/04 §4 шаг 1 требует magic).
+       Сбой записи/сброса — код 4 (Docs/06 §3), молчать нельзя. */
+    bsp_iwdg_feed();
+    fr = f_write(&test_file, log_file_header, (UINT)VLOG_FILE_HEADER_SIZE, &bw);
+    if (fr != FR_OK || bw != (UINT)VLOG_FILE_HEADER_SIZE) {
+        bsp_uart_printf("[REC] ERR: file header write failed (%u, bytes=%u)\r\n",
+                        (unsigned int)fr, (unsigned int)bw);
+        (void)f_close(&test_file);
+        fault_blink_code(4u);
+    }
+
+    bsp_iwdg_feed();
+    fr = f_sync(&test_file);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[REC] ERR: file header sync failed (%u)\r\n", (unsigned int)fr);
+        (void)f_close(&test_file);
+        fault_blink_code(4u);
+    }
+
+    bsp_uart_printf("[REC] LOG file: %s\r\n", g_log_name);
+
+    return true;
+}
+
+/**
+ * Штатно остановить сессию — нажатие PC13 в STATE_RECORDING (Docs/05 §1
+ * STOPPED, Docs/06 §1.2). Порядок фиксирован:
+ *   1) дописать ЦЕЛЫЕ блоки, оставшиеся в кольце: seal двигает head, и если
+ *      слот tail не освобождён, публикация PARTIAL объявила бы кольцо пустым
+ *      (защита внутри ring_seal_partial, потеря считается в overflow_count);
+ *   2) ring_seal_partial() — остаток 1..679 сэмплов нулями, sample_count и
+ *      бит PARTIAL в заголовке (Docs/04 §3.1 бит 2);
+ *   3) дописать опубликованный PARTIAL-блок («last block written to SD»);
+ *   4) f_sync + f_close (Docs/05 §1: файл корректно закрыт, питание можно
+ *      снимать), отчёт в UART с именем файла и счётчиками (Docs/06 §4).
+ * Retry bounded (STOP_DRAIN_MAX_RETRIES): лестница Docs/03 §2.6 ещё не собрана
+ * (этап D1.4), а зависать на остановке нельзя — сбой печатается, файл
+ * закрывается с тем, что реально легло на карту.
+ */
+static void stop_recording(void)
+{
+    uint32_t stall = 0u;
+    uint32_t ovr_before;
+    FRESULT fr;
+
+    while (ring_block_ready()) {
+        bsp_iwdg_feed();
+        if (write_ring_block()) {
+            stall = 0u;
+        } else {
+            stall++;
+            if (stall >= STOP_DRAIN_MAX_RETRIES) {
+                bsp_uart_printf("[STOP] ERR: card stopped accepting blocks\r\n");
+                break;
+            }
+        }
+    }
+
+    ovr_before = ring_overflow_count();
+    if (ring_seal_partial()) {
+        stall = 0u;
+        while (ring_block_ready()) {
+            bsp_iwdg_feed();
+            if (write_ring_block()) {
+                stall = 0u;
+            } else {
+                stall++;
+                if (stall >= STOP_DRAIN_MAX_RETRIES) {
+                    bsp_uart_printf("[STOP] ERR: PARTIAL block not written\r\n");
+                    break;
+                }
+            }
+        }
+    } else if (ring_overflow_count() != ovr_before) {
+        /* seal не смог опубликовать хвост: места в кольце не было. Потеря
+           учтена кольцом, обязан сообщить и здесь (Docs/05 §2.2) */
+        bsp_uart_printf("[STOP] WARN: tail block dropped, ring full\r\n");
+    }
+
+    bsp_iwdg_feed();
+    fr = f_sync(&test_file);
+    if (fr != FR_OK) {
+        bsp_uart_printf("[STOP] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
+    }
+
+    bsp_iwdg_feed();
+    fr = f_close(&test_file);
+    if (fr != FR_OK) {
+        /* FAT/DIR не дописаны: данные блоков на карте, но размер файла по FAT
+           мог не соврать — код 4 по Docs/06 §3 не ставим (лестница D1.4),
+           теряем только метаданные закрытия; случай печатается */
+        bsp_uart_printf("[STOP] ERR: f_close failed (%u)\r\n", (unsigned int)fr);
+    }
+
+    bsp_uart_printf("[STOP] LOG file: %s, blocks = %u, write errors = %u, ring dropped = %u\r\n",
+                    g_log_name, (unsigned int)g_blocks_written, (unsigned int)g_write_errors,
+                    (unsigned int)ring_overflow_count());
+    g_log_name[0] = '\0';
+}
+
+/**
  * TIM2 — страховочный опрос датчика: update-флаг каждые 10 мс (Docs/01 §3,
  * Docs/02 §4 "Страховка по таймеру"). Если фронт FWM на PB5 потерян, главный
  * цикл всё равно раз в 10 мс попробует вычитку (g_tim2_poll_flag).
@@ -687,7 +1040,6 @@ int main(void)
     uint8_t chip_id;
     FRESULT fr;
     UINT bw;
-    char log_name[LOG_NAME_BUFFER_SIZE];
 
     /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем ТОЛЬКО
        при ИЗМЕНЕНИИ счётчика (стоп флуда [RUN]) и с конкретным кодом сбоя
@@ -695,14 +1047,11 @@ int main(void)
        одной транзакции не переводит сессию в код 1. */
     static uint32_t last_capture_err = 0u;
 
-    /* Сбои записи потребителя (Docs/05 §2.2): печатаем на ПЕРВОМ сбое и на
-       смену его кода, а не на каждой итерации — ветка retry без сдвига tail
-       срабатывает каждый цикл (тот же антифлуд, что у [RUN] ERR захвата). */
-    static FRESULT last_write_fr = FR_OK;
-
     /* Сброшенные производителем блоки (Docs/05 §2.1): единственный признак
        того, что запись на карту отстаёт от захвата. Печать — только на
-       изменение счётчика. */
+       изменение счётчика и только в RECORDING (в IDLE/STOPPED кольцо
+       сознательно переполняется: данные там не нужны). Антифлуд записи
+       (g_last_write_fr) переехал в write_ring_block(). */
     static uint32_t last_ring_ovr = 0u;
 
     bsp_meminit();
@@ -868,89 +1217,49 @@ int main(void)
         HAL_Delay(OK_FLASH_MS);
     }
 
-    /* --- D1.3: открыть файл сессии (Docs/04 §1.1). Имя подбирает
-       open_next_log_file(): ОДИН проход корневого каталога (f_opendir +
-       f_readdir), минимальный свободный LOG_%04u.BIN, открытие
-       FA_CREATE_NEW | FA_WRITE. FA_CREATE_ALWAYS для файла сессии запрещён
-       (truncate прошлой сессии, lib/FatFs/ff.c:3363); FA_OPEN_ALWAYS здесь
-       тоже не используется: каждая сессия = НОВЫЙ файл (Docs/04 §1.1),
-       а f_lseek к objsize нужен только в переоткрытии после L1
-       (Docs/03 §2.6 шаг 4) — это часть лестницы потребителя.
-       Свободных имён нет (LOG_9999.BIN занят) — сессия не начинается, прибор
-       остаётся в IDLE-сердцебиении, в UART строка NO_NAME, отдельного LED-кода
-        нет (Docs/04 §1.1, Docs/06 §3.2). ---
-        M2: заголовок файла VLOG (первые 4096 Б) пишется и сбрасывается через
-        f_sync СРАЗУ после f_open, до первого блока данных (Docs/04 §1.2):
-        при обрыве питания позже метаданные формата (magic, sample_rate_hz,
-        lsb_per_g, hdr_crc32) не должны зависеть от того, дожил ли файл до
-        закрытия. Заголовок больше не переписывается в течение сессии; сбой
-        f_write/f_sync здесь — код 4 (Docs/06 §3). Потребитель ниже заполняет
-        16-байтный заголовок каждого блока (block_seq, sample_index, flags,
-        temp_i8, crc32_payload — Docs/04 §3) перед отдачей слота в f_write. --- */
-    bsp_uart_printf("[BOOT] Searching free LOG name ...\r\n");
-    bsp_iwdg_feed();
-    fr = open_next_log_file(&test_file, log_name);
-    if (fr == FR_NO_FILE) {
-        bsp_uart_printf("[BOOT] NO_NAME\r\n");
-        idle_heartbeat_forever();
-    }
-    if (fr != FR_OK) {
-        bsp_uart_printf("[BOOT] ERR: open LOG failed (%u)\r\n", (unsigned int)fr);
-        /* Каталог/карта не пустили открытие файла сессии — та же обработка,
-           что у f_open на тесте: код 2 (Docs/06 §2 п.2, §3) */
-        fault_blink_code2();
-    }
-
-    bsp_uart_printf("[BOOT] LOG file: %s\r\n", log_name);
-
-    /* --- M2: заголовок файла VLOG до первого блока данных (Docs/04 §1.2) ---
+    /* --- конец BOOT: заголовок VLOG готовится один раз, сессия НЕ открыта ---
        build_file_header() заполняет 64 байта структуры (Docs/04 §2) и нули до
-       конца 4096 Б; hdr_crc32 — CRC32 от байт 0x00..0x3B. Сбой записи или
-       сброса — код 4 (Docs/06 §3): без заголовка часы CRC-валидных блоков
-       нечитаемы (Docs/04 §4 шаг 1 требует magic), молчать нельзя. */
+       конца 4096 Б; hdr_crc32 — CRC32 от байт 0x00..0x3B. Состав заголовка
+       фиксирован профилем датчика (Docs/02 §4), поэтому буфер собирается ОДИН
+       раз здесь, а на карту пишется при каждом старте сессии — сразу после
+       f_open, до первого блока данных (Docs/04 §1.2), см. start_recording().
+       Файл сессии открывается нажатием PC13 (Docs/06 §1.2), а не на BOOT:
+       прибор не начинает запись сразу после включения и не зависит от того,
+       когда питание снимут. Имя подбирает open_next_log_file() одним проходом
+       корневого каталога, FA_CREATE_NEW | FA_WRITE (Docs/04 §1.1); свободных
+       имён нет -> [REC] NO_NAME и остаёмся в IDLE (Docs/06 §3.2). */
     build_file_header();
-    bsp_iwdg_feed();
-    bw = 0u;
-    fr = f_write(&test_file, log_file_header, (UINT)VLOG_FILE_HEADER_SIZE, &bw);
-    if (fr != FR_OK || bw != (UINT)VLOG_FILE_HEADER_SIZE) {
-        bsp_uart_printf("[BOOT] ERR: file header write failed (%u, bytes=%u)\r\n",
-                        (unsigned int)fr, (unsigned int)bw);
-        fault_blink_code(4u);
-    }
 
-    /* f_sync ОБЯЗАТЕЛЕН сразу после заголовка, до первого блока данных
-       (Docs/04 §1.2): метаданные формата обязаны пережить обрыв питания даже
-       если до f_close дело не дошло */
-    bsp_iwdg_feed();
-    fr = f_sync(&test_file);
-    if (fr != FR_OK) {
-        bsp_uart_printf("[BOOT] ERR: file header sync failed (%u)\r\n", (unsigned int)fr);
-        fault_blink_code(4u);
-    }
+    button_init();
+    g_state = STATE_IDLE;
+    led_apply_state(g_state, HAL_GetTick());
+    bsp_uart_printf("[BOOT] IDLE: press PC13 to record\r\n");
 
-    bsp_uart_printf("[BOOT] VLOG file header written and synced\r\n");
-
-    /* --- рабочий цикл: производитель в прерываниях + потребитель (D1.3) ---
+    /* --- рабочий цикл: производитель в прерываниях + потребитель (D1.3) +
+       машина состояний IDLE/RECORDING/STOPPED (Docs/05 §1, Docs/06 §1, §1.2) ---
        Захват (Docs/02 §4 п.1..4, Docs/05 §2 п.1): INT1 (или флаг TIM2 каждые
        10 мс) -> bsp_capture_start_dma(): Quiesce -> FIFO_LENGTH ->
        N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX. Разбор фреймов и
        складывание в кольцо — В прерывании завершения приёма. Здесь только
-       запуск следующей вычитки и настольная индикация. Динамика FIFO читается
-       заново каждый заход.
-       Потребитель (Docs/05 §2.2, находка B5) — в этом же цикле ниже: ОДИН
-       блок за итерацию. Захват и запись не блокируют друг друга: вычитка не
-       ждёт карту (SPI1-DMA в прерываниях), карта не ждёт датчика (кольцо
-       16 слотов = 15 целых блоков = 6.375 с запаса, Docs/05 §2.1), поэтому
-       f_write спокойно берёт свой бюджет карты (до 450 мс на блок,
-       Docs/03 §2.4), а датчик продолжает наполнять кольцо.
+       запуск следующей вычитки. Динамика FIFO читается заново каждый заход.
+       Вычитка сознательно НЕ остановлена в IDLE/STOPPED: FIFO датчика (1024 Б)
+       обязан вычитаться и в покое, иначе датчик переполняет его сам; данные,
+       накопленные в кольце вне RECORDING, не пишутся на карту, а выбрасываются
+       ring_init() при старте сессии ( Docs/06 §1.2, Docs/05 §1).
+       Потребитель (Docs/05 §2.2, находка B5) — в ветке RECORDING ниже: ОДИН
+       блок за итерацию (write_ring_block()). Захват и запись не блокируют друг
+       друга: вычитка не ждёт карту (SPI1-DMA в прерываниях), карта не ждёт
+       датчика (кольцо 16 слотов = 15 целых блоков = 6.375 с запаса,
+       Docs/05 §2.1), поэтому f_write спокойно берёт свой бюджет карты (до
+       450 мс на блок, Docs/03 §2.4), а датчик продолжает наполнять кольцо.
+       Кнопка PC13 опрашивается каждый проход: button_pressed() отдаёт одно
+       событие на физическое нажатие, антидребезг 30 мс (src/bsp_button.c).
        Этот цикл так же удерживает весь путь захвата от линкерского
        --gc-sections. */
-     while (1) {
-         bool need_capture;
-         /* Снимок счётчика сброшенных кольцом блоков на ЭТОТ проход: он
-            обслуживает и бит OVERFLOW заголовка блока (Docs/04 §3.1), и
-            UART-отчёт ниже — счётчик читается один раз за итерацию */
-         uint32_t ovr = ring_overflow_count();
+    while (1) {
+        uint32_t now = HAL_GetTick();
+        bool pressed = button_pressed();
+        bool need_capture;
 
         /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
            INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий
@@ -993,11 +1302,12 @@ int main(void)
         /* Разбор принятого пакета уже выполнен в DMA2_Stream0_IRQHandler через
            bsp_capture_parse_last_packet() (Docs/05 §2 п.1) — до того, как сюда
            добрался бы перезапуск DMA в тот же spi_rx_buf (аудит M1, BUG-2).
-           Флаг остался только индикацией: PB2 дёргается на каждый принятый пакет
-           — визуальная проверка всего цикла INT1 -> DMA -> разбор -> кольцо. */
+           Прежний служебный рисунок «PB2 переключается на каждый принятый
+           пакет» УБРАН (Docs/06 §1.1): он ломал сердцебиение IDLE, постоянный
+           свет STOPPED и вспышку на подтверждённый блок в RECORDING. Флаг
+           остался признаком завершённой транзакции — проверка сбоя ниже. */
         if (g_dma_done) {
             g_dma_done = false;
-            HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
 
             /* Сбой мог родиться в прерывании TC (разбор пакета, код 4/9) уже
                после проверки в блоке запуска — проверяем и здесь, по той же
@@ -1020,107 +1330,70 @@ int main(void)
            следующая вычитка возможна. Фатальным сбой захвата остаётся только
            на этапе BOOT. */
 
-        /* --- D1.3: потребитель кольца (Docs/05 §2.2, находка B5) ---
-           ОДИН блок за итерацию: ring_block_ready() -> f_write РОВНО 4096 байт
-           из слота ring_buf[tail] (Docs/03 §2: 4096 Б = 8 секторов FatFs за один
-           вызов = один HAL_SD_WriteBlocks_DMA; слот в .d1ram + aligned(4) —
-           проходит проверку буфера в lib/FatFs/diskio.c) -> и только после
-           подтверждения картой (FR_OK И bw == 4096) ring_advance_tail().
-           Подтверждение обязательно (Docs/05 §2.2): пока карта блок не приняла,
-           слот обязан остаться READY, иначе ещё не записанный блок был бы молча
-           перезаписан производителем.
-           Единица «блок за итерацию» сознательна: полный профиль производит
-           один блок за 425 мс (Docs/04 §1.3), а запас кольца — 15 целых блоков
-           = 6.375 с (Docs/05 §2.1), так что кольцу хватает и одного блока за
-           проход главного цикла.
-            M2 (Docs/04 §3): перед f_write stamp_block_header() заполняет
-            16-байтный заголовок блока — block_seq = g_blocks_written (первый
-            блок данных = 0), sample_index = k * 680 (находка A19, потерь на
-            этом этапе нет), sample_count = 680, бит 0 OVERFLOW из
-            ring_overflow_count(), temp_i8 = 23 (временное значение),
-            crc32_payload = zlib.crc32 по байтам 0x10..0xFFF (заголовок CRC не
-            покрыт, §3.2). При сбойной записи заголовок остаётся от этого же
-            block_seq: tail не сдвинут, блок READY и будет записан повторно.
-            Ещё НЕ делаются (следующие шаги): лестница ошибок записи L0/L1
-            (Docs/03 §2.6), конец места + PARTIAL через ring_seal_partial()
-            (Docs/05 §1), флаги SENSOR_OVR/VDD_LOW (Docs/04 §3.1) и реальная
-            temp_i8 (Docs/02 §5). */
-        if (ring_block_ready()) {
-            uint8_t *block_ptr = ring_tail_ptr();
-            FRESULT wr;
-            uint8_t block_flags = 0u;
+        switch (g_state) {
+        case STATE_IDLE:
+            /* PB2 50 мс раз в 2.5 с (Docs/06 §1); на карту не пишем ничего */
+            led_idle_update(now);
 
-            /* Docs/04 §3.1 бит 0: кольцо сбросило блок после последнего
-               подтверждения записи -> OVERFLOW в этот (следующий) блок */
-            if (ovr != g_ring_ovr_at_last_advance) {
-                block_flags |= VLOG_FLAG_OVERFLOW;
-            }
-
-            stamp_block_header(block_ptr, g_blocks_written, block_flags);
-
-            bw = 0u;
-            wr = f_write(&test_file, block_ptr, (UINT)RING_BLOCK_SIZE, &bw);
-
-            if (wr == FR_OK && bw == (UINT)RING_BLOCK_SIZE) {
-                ring_advance_tail();
-                g_blocks_written++;
-                /* Флаг OVERFLOW отдан этому блоку: снимок счётчика переносится
-                   на момент подтверждения записи (следующий блок стартует с 0
-                   по бит 0, если новых сбросов не было) */
-                g_ring_ovr_at_last_advance = ovr;
-
-                if ((g_blocks_written % RUN_LOG_BLOCKS_STEP) == 0u) {
-                    bsp_uart_printf("[RUN] Blocks written: %u\r\n", (unsigned int)g_blocks_written);
-                }
-
-                /* f_sync раз в 64 блока (~27.2 с при полной скорости):
-                   после обрыва питания по имени файла доступны блоки только до
-                   последнего f_sync, поэтому интервал — это объём допустимой
-                   потери, а не косметика (Docs/05 §2.2). f_sync на каждом
-                   блоке запрещён: он убивает скорость записи. */
-                if ((g_blocks_written % RUN_SYNC_BLOCKS_STEP) == 0u) {
-                    fr = f_sync(&test_file);
-                    if (fr != FR_OK) {
-                        /* Сбой сброса FAT/DIR — ошибка записи (Docs/06 §3 код 4).
-                           Код 4 здесь НЕ ставим: лестница Docs/03 §2.6 — следующий
-                           шаг; молчать тоже нельзя — строка с кодом в UART.
-                           tail уже сдвинут: данные блока на карте, под вопросом
-                           только метаданные этого момента. */
-                        bsp_uart_printf("[RUN] ERR: f_sync failed (%u)\r\n", (unsigned int)fr);
-                    } else {
-                        bsp_uart_printf("[RUN] Blocks written: %u (synced)\r\n",
-                                        (unsigned int)g_blocks_written);
-                    }
-                }
-            } else {
-                /* Сбой записи: tail НЕ двигаем, блок остаётся READY и будет
-                   переписан на следующей итерации. Признак конца места —
-                   FR_OK при bw < 4096 (в FatFs R0.12c кода FR_DISK_FULL нет,
-                   Docs/03 §2.5): он печатается кодом 0 и недосчитанными
-                   байтами, штатный STOPPED + seal_partial подключаются вместе
-                   с лестницей Docs/03 §2.6. Печать — на первом сбое и на смене
-                   кода: retry без прогресса происходит каждый цикл. */
-                g_write_errors++;
-                if (g_write_errors == 1u || wr != last_write_fr) {
-                    bsp_uart_printf("[RUN] ERR: f_write failed (code %u, bytes %u, errors %u)\r\n",
-                                    (unsigned int)wr, (unsigned int)bw,
-                                    (unsigned int)g_write_errors);
-                    last_write_fr = wr;
+            if (pressed) {
+                /* Новый файл + заголовок VLOG (Docs/04 §1.1, §1.2). Отказ —
+                   остаёмся в IDLE, причина в UART (Docs/06 §3.2) */
+                if (start_recording()) {
+                    g_state = STATE_RECORDING;
+                    led_apply_state(g_state, now);
+                    /* Счётчик сброшенных блоков обнулён ring_init() в
+                       start_recording(): антифлуд-снимок обязан стартовать с 0,
+                       иначе первый же проход RECORDING напечатал бы
+                       «ring blocks dropped = 0» */
+                    last_ring_ovr = 0u;
                 }
             }
-        }
+            break;
 
-        /* Отставание записи от захвата видно по кольцу: сброшенных блоков нет —
-           consumer успевает, есть — карта медленнее профиля (Docs/03 §2.4:
-           устойчивая пауза 450 мс/блок съедает 15 блоков примерно за 250
-           блоков). Печать — только на изменение счётчика. ovr — снимок этого
-           прохода, он же обслужен битом OVERFLOW в заголовке блока выше
-           (счётчик не читается дважды). */
-        {
-            if (ovr != last_ring_ovr) {
-                bsp_uart_printf("[RUN] WARN: ring blocks dropped = %u\r\n", (unsigned int)ovr);
-                last_ring_ovr = ovr;
+        case STATE_RECORDING:
+            /* PB2 покоится выключен; вспышку 5 мс ставит write_ring_block()
+               на каждый подтверждённый картой блок (Docs/06 §1) */
+            led_recording_update(now);
+
+            /* Потребитель (Docs/05 §2.2) gated состоянием: ОДИН блок за
+               итерацию, включая stamp_block_header() с block_seq =
+               g_blocks_written и sample_index = k * 680 (Docs/04 §3) */
+            if (ring_block_ready()) {
+                (void)write_ring_block();
             }
+
+            /* Отставание записи от захвата видно по кольцу: сброшенных блоков
+               нет — consumer успевает, есть — карта медленнее профиля
+               (Docs/03 §2.4). Печать — только на изменение счётчика и только
+               здесь: в IDLE/STOPPED переполнение кольца штатно (данные там не
+               нужны) и не должно печататься каждый цикл. */
+            if (ring_overflow_count() != last_ring_ovr) {
+                last_ring_ovr = ring_overflow_count();
+                bsp_uart_printf("[RUN] WARN: ring blocks dropped = %u\r\n",
+                                (unsigned int)last_ring_ovr);
+            }
+
+            if (pressed) {
+                stop_recording();
+                g_state = STATE_STOPPED;
+                led_apply_state(g_state, now);
+            }
+            break;
+
+        case STATE_STOPPED:
+        default:
+            /* PB2 горит ПОСТОЯННО (Docs/06 §1): файл закрыт, питание можно
+               снимать. Файл сессии уже закрыт в stop_recording() */
+            led_write(true);
+
+            if (pressed) {
+                /* Возврат в IDLE (Docs/06 §1.2): следующая сессия — следующим
+                   нажатием, с новым именем LOG_%04u.BIN */
+                g_state = STATE_IDLE;
+                led_apply_state(g_state, now);
+                bsp_uart_printf("[STOP] -> IDLE\r\n");
+            }
+            break;
         }
 
         /* Кормление watchdog — в КОНЦЕ итерации (Docs/05 §2.3, аудит M1 W-10):
@@ -1128,7 +1401,8 @@ int main(void)
            разбор фреймов живёт в прерывании, f_write обслуживает ОДИН блок
            4096 Б в бюджет карты (Docs/03 §2.4), а сами циклы ожидания карты
            кормят watchdog изнутри (diskio.c/wait_card_transfer,
-           bsp_sdio_wait_transfer). Живой цикл всегда успевает в таймаут 8.0 с
+           bsp_sdio_wait_transfer). В IDLE и STOPPED кормёжка безусловна
+           (Docs/05 §2.3). Живой цикл всегда успевает в таймаут 8.0 с
            (наихудшие 5.12 с при быстром LSI), зависание — сброс.
            Ужесточение Docs/05 §2.3 («кормить только при реальном прогрессе»,
            т.е. по сдвигу tail, порог зависания 4.0 с -> код 4) подключается

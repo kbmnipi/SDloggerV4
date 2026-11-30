@@ -36,6 +36,8 @@ void ring_init(void)
     g_ring.tail = 0u;
     g_ring.current_block_samples = 0u;
     g_ring.overflow_count = 0u;
+    g_ring.sealed_slot = RING_NO_SEALED_SLOT;
+    g_ring.sealed_samples = 0u;
 }
 
 bool ring_push_sample(int16_t x, int16_t y, int16_t z)
@@ -114,4 +116,79 @@ void ring_advance_tail(void)
        (f_write FR_OK и bw == 4096): до этого слот обязан оставаться READY,
        иначе потерянный блок будет перезаписан производителем молча */
     g_ring.tail = (uint16_t)((g_ring.tail + 1u) & RING_BLOCK_MASK);
+}
+
+/* --- seal остатка (Docs/05 §2.2, Docs/04 §3.1 бит 2, Docs/06 §1.2) ---
+   Вызывается только контекстом потребителя (главный цикл) на остановке
+   сессии: head двигает производитель, здесь его двигает потребитель — поэтому
+   производитель на время операции закрыт критической секцией. */
+
+bool ring_seal_partial(void)
+{
+    uint16_t used;
+    uint8_t *block;
+    bool published = false;
+
+    __disable_irq();
+
+    used = g_ring.current_block_samples;
+
+    /* used == 0 — неполного блока нет. used >= RING_SAMPLES_PER_BLOCK не
+       бывает (ring_push_sample обнуляет счётчик на 680), но проверка держит
+       seal в рамках полезной нагрузки: писать за 0xFFF нельзя */
+    if (used > 0u && used < RING_SAMPLES_PER_BLOCK) {
+        if (((g_ring.head + 1u) & RING_BLOCK_MASK) == g_ring.tail) {
+            /* Слот tail не освобождён: публикация сделала бы head == tail,
+               кольцо объявилось бы пустым и 15 ещё не записанных блоков
+               потерялись бы молча. Терять хвост 1..679 сэмплов лучше, чем
+               целые блоки; потеря учтена, а не промолчана. */
+            g_ring.overflow_count++;
+        } else {
+            block = ring_buf[g_ring.head];
+
+            /* Нулевое дополнение хвоста обязательно: crc32_payload считается
+               по всем 4080 байтам нагрузки, включая пустоту (Docs/04 §3) */
+            for (uint16_t i = used; i < RING_SAMPLES_PER_BLOCK; i++) {
+                uint8_t *dst = &block[RING_HEADER_SIZE + (uint32_t)i * RING_SAMPLE_SIZE];
+
+                dst[0] = 0u;
+                dst[1] = 0u;
+                dst[2] = 0u;
+                dst[3] = 0u;
+                dst[4] = 0u;
+                dst[5] = 0u;
+            }
+
+            block[RING_HEADER_SAMPLE_COUNT_OFF] = (uint8_t)(used & 0xFFu);
+            block[RING_HEADER_SAMPLE_COUNT_OFF + 1u] = (uint8_t)(used >> 8);
+            block[RING_HEADER_FLAGS_OFF] |= RING_FLAG_PARTIAL;
+
+            g_ring.sealed_slot = g_ring.head;
+            g_ring.sealed_samples = used;
+
+            /* Барьер перед публикацией индекса — то же правило, что у
+               ring_push_sample (Docs/05 §2 п.1) */
+            __DMB();
+
+            g_ring.head = (uint16_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
+            g_ring.current_block_samples = 0u;
+            published = true;
+        }
+    }
+
+    __enable_irq();
+
+    return published;
+}
+
+uint16_t ring_sealed_samples(void)
+{
+    /* Отчёт привязан к слоту: PARTIAL-блок обязан быть именно тем слотом,
+       который consumer читает сейчас. Иначе count утёк бы в заголовок целого
+       блока, следующего за sealed (нарушение проверки Docs/04 §3.2 п.3). */
+    if (g_ring.sealed_slot != g_ring.tail) {
+        return 0u;
+    }
+
+    return g_ring.sealed_samples;
 }
