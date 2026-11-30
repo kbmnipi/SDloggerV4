@@ -1,7 +1,8 @@
 SDloggerV4 — отчёт по памяти (артефакт доказательства, находка A36 / открытый вопрос D3)
-Замер: 2026-11-30, код M2 + D1.4 + D1.6 (состояние после 27ee587). Прежняя линия от
-2026-11-30 (M2 + D1.4, .d1ram 75356) перекрыта этим отчётом: удалён настольный
-test_block[4096] (D1.6), расчёт в Docs/01 §5.1 снят с этих цифр.
+Замер: 2026-11-30, код M2 + D1.4 + D1.6 + D1.8 (состояние после D1.8: _USE_FASTSEEK = 0,
+_USE_EXPAND = 0 в lib/FatFs/ffconf.h). Прежняя линия от 2026-11-30 (M2 + D1.4 + D1.6:
+.text 28316, .d1ram 71260, Flash 32744, пик MSP 696/576) перекрыта этим отчётом:
+D1.8 выключил fast-seek и f_expand — удалён мёртвый код ff.c и поле cltbl из FIL.
 
 Как получено (обе сборки обязаны пройти ASSERT скрипта линковщика):
   pio run -e release
@@ -21,32 +22,32 @@ release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30
 .pio\build\release\firmware.elf  :
 section               size        addr
 .isr_vector            392   134217728
-.text                28316   134218120
-.rodata               3348   134246436
-.ARM.extab               0   134249784
-.ARM                     8   134249784
-.preinit_array           0   134249792
-.init_array              8   134249792
-.fini_array              4   134249800
+.text                27960   134218120
+.rodata               3348   134246080
+.ARM.extab               0   134249428
+.ARM                     8   134249428
+.preinit_array           0   134249436
+.init_array              8   134249436
+.fini_array              4   134249444
 .data                 1080   536870912
 .bss                  2248   536871992
-.d1ram               71260   536874240
-._user_heap_stack     4100   536945500
+.d1ram               71256   536874240
+._user_heap_stack     4096   536945496
 .ccmram               1024   268435456
 .ARM.attributes         42           0
 .comment               126           0
 .debug_frame            96           0
-Total               112052
+Total               111688
 
-Flash (загружаемая образ-часть, по отчёту PlatformIO): 32744 Б (3.1 % из 1 МиБ)
+Flash (загружаемая образ-часть, по отчёту PlatformIO): 32388 Б (3.1 % из 1 МиБ)
 
 D1 SRAM (0x20000000, 131072 Б):
   .data               1080
   .bss                2248
-  .d1ram             71260
-  ._user_heap_stack   4100   (MSP-резерв: _Min_Stack_Size 4096 + 4 Б выравнивания конца)
+  .d1ram             71256
+  ._user_heap_stack   4096   (MSP-резерв: _Min_Stack_Size 4096)
   ----------------  -------
-  итого              78688   = 60.0 % D1, свободно 52384 Б
+  итого              78680   = 60.0 % D1, свободно 52392 Б
 
 CCM (0x10000000, 65536 Б):
   .ccmram             1024   — таблица CRC32 crc_table[256] (src/crc32.c:20), этап D1.5
@@ -55,30 +56,32 @@ CCM (0x10000000, 65536 Б):
 ================================================================================
 debug (-Og -g3)
 ================================================================================
-Идентично по ОЗУ: .data 1080, .bss 2248, .d1ram 71260, ._user_heap_stack 4100,
-.ccmram 1024. Отличаются только загружаемые части: .text 29732 (vs 28316), .rodata 3348.
-Flash (PlatformIO): 34160 Б (3.3 %). Отдельно .debug_* = 1 170 438 Б — в flash не пишутся.
+Идентично по ОЗУ: .data 1080, .bss 2248, .d1ram 71256, ._user_heap_stack 4096,
+.ccmram 1024. Отличаются только загружаемые части: .text 29368 (vs 27960), .rodata 3348.
+Flash (PlatformIO): 33796 Б (3.2 %). Отдельно .debug_* = 1 171 821 Б — в flash не пишутся.
 
 ================================================================================
-Прирост против прежней линии (2026-11-30, M2 + D1.4)
+Прирост против прежней линии (2026-11-30, M2 + D1.4 + D1.6)
 ================================================================================
-  .d1ram  75356 → 71260   (−4096): удалён test_block[4096] — настольный TEST.BIN (D1.6)
-  .bss      2240 → 2248      (+8): состояние антидребезга PA8 (g_card_present, g_card_raw,
-                          g_card_change_ms) + выравнивание (D1.6)
-  Flash   32280 → 32744    (+464): живой опрос PA8 (bsp_sdio_card_present +
-                          card_detect_update + card_removed_halt), рисунок BOOT 100/200 мс
-                          (boot_led_pulse x7), проверка fs.csize, новые UART-строки
-  .ccmram   1024 (без изменений)
+  .text   28316 → 27960   (−356): удалён код fast-seek (`#if _USE_FASTSEEK` в ff.c:1434-1460,
+                           3459, 3541, 3646, 4010-4044) и f_expand (ff.c:5135-5221) (D1.8)
+  Flash   32744 → 32388   (−356): то же; release и debug уменьшились одинаково (34160 → 33796)
+  .d1ram   71260 → 71256     (−4): поле `DWORD *cltbl` удалено из FIL (ff.h:166-167 при
+                           _USE_FASTSEEK = 0) -> sizeof(FIL) 560 → 556, объект session_file
+  ._user_heap_stack 4100 → 4096 (−4): конец .d1ram сместился до слова — резерв выровнен
+                           без 4 Б хвоста (scripts/STM32F405RGT6_CCM.ld:175)
+  .bss      2248, .data 1080, .ccmram 1024 (без изменений)
 
 ================================================================================
-Разбивка .d1ram = 71260 Б (по .pio/build/release/firmware.map)
+Разбивка .d1ram = 71256 Б (по .pio/build/release/firmware.map)
 ================================================================================
-.d1ram          0x20000d00  0x1165c   (сумма)
+.d1ram          0x20000d00  0x11658   (сумма)
   bsp_capture.o  0x20000d00      0xFC    (252)   g_tx_dummy[252]
   log_ring.o     0x20000dfc    0x10000  (65536) ring_buf[16][4096]
-  main.o         0x20010dfc     0x1560  (5472)  = log_file_header 4096 + FATFS 560
-                                                + FIL 560 (session_file) + spi_rx_buf[256]
-Проверка: 252 + 65536 + 5472 = 71260. Конец .d1ram = _ed1ram = 0x2001235C, следом
+  main.o         0x20010dfc     0x155C  (5468)  = log_file_header 4096 + FATFS 560
+                                                 + FIL 556 (session_file, без cltbl)
+                                                 + spi_rx_buf[256]
+Проверка: 252 + 65536 + 5468 = 71256. Конец .d1ram = _ed1ram = 0x20012358, следом
 ._user_heap_stack 0x20012360..0x20013360 (MSP на старте = 0x20013360): стек растётся
 ВНИЗ и при переполнении резерва 4096 Б попадёт прежде всего в ring_buf, log_file_header,
 FATFS.win, FIL.buf, spi_rx_buf, g_tx_dummy, то есть в DMA-буферы (Docs/01 §5.1) —
@@ -91,14 +94,17 @@ FATFS.win, FIL.buf, spi_rx_buf, g_tx_dummy, то есть в DMA-буферы (D
   Get-ChildItem .pio\build\release -Recurse -Filter *.su
   (каждая строка .su: "file:line:col:function<TAB>bytes<TAB>storage")
 
-release: функций с измеренным стеком 467, максимум одной функции 160 Б (main),
-         сумма по всем функциям 5728 Б (верхняя, заведомо недостижимая граница —
-         сумма НЕ является пиком: она считает и mutually exclusive ветки)
+release: функций с измеренным стеком 466 (было 467 — f_expand больше нет), максимум одной
+         функции 160 Б (main), сумма по всем функциям 5656 Б (верхняя, заведомо
+         недостижимая граница — сумма НЕ является пиком: она считает и mutually exclusive
+         ветки)
   Топ: 160 main | 144 f_rename | 128 f_unlink | 120 HAL_SD_InitCard |
-       120 HAL_SD_GetCardStatus | 104 f_mkdir | 96 f_open | 80 HAL_SD_MspInit
-  (f_rename / f_unlink / f_mkdir / f_expand / f_getfree в проекте не вызываются.)
+       120 HAL_SD_GetCardStatus | 104 f_mkdir | 96 f_open | 80 HAL_SD_MspInit |
+       72 f_stat | 64 HAL_SD_ReadBlocks | 64 HAL_SD_WriteBlocks
+  (f_rename / f_unlink / f_mkdir / f_getfree в проекте не вызываются; f_expand при
+   D1.8 вообще отсутствует в образе.)
 
-debug (-Og): 549 функций, максимум 152 Б (f_rename), сумма 7220 Б. Инлайнинга почти
+debug (-Og): 547 функций (было 549), максимум 152 Б (f_rename), сумма 7148 Б. Инлайнинга почти
   нет, поэтому каждая функция main.c стоит отдельным кадром (main = 32 Б,
   open_next_log_file = 96 Б, stop_recording = 40 Б) — цепочка глубже, чем в release.
 
@@ -106,45 +112,51 @@ debug (-Og): 549 функций, максимум 152 Б (f_rename), сумма 
 встроены open_next_log_file, start_recording, stop_recording, recover_session,
 card_removed_halt, led_*, build_file_header, vlog_put_* — их локали входят в 160 Б
 кадра main. Отдельные кадры у main.c имеют только: main 160, write_ring_block 32,
-fault_blink_code 24, boot_led_pulse 16, fault_blink_code1 8.
+fault_blink_code 24, boot_led_pulse 16, fault_blink_code1 8 (в main.su ровно эти пять
+строк). В FatFs при -O2 встроены (кадров .su не имеют): sync_window, put_fat, dir_read,
+dir_sdi, move_window; sd_write_once встроен в disk_write.
 
 ================================================================================
-Пиковый стек MSP: расчёт цепочки вызовов + вложенность ISR (этап D1.6, закрыто)
+Пиковый стек MSP: расчёт цепочки вызовов + вложенность ISR (D1.6; пересчёт после D1.8)
 ================================================================================
-Метод: по kadрам .su берётся САМАЯ ГЛУБОКАЯ достижимая цепочка (вложенные кадры
+Метод: по кадрам .su берётся САМАЯ ГЛУБОКАЯ достижимая цепочка (вложенные кадры
 складываются, последовательные вызовы — нет: считается только худшая ветка), затем
 сверху добавляются аппаратные фреймы вложенных прерываний и кадр старта.
 
-A) Поток main / FatFs / SDIO (release, кадры .su):
+A) Поток main / FatFs / SDIO (release, кадры .su; встраивание -O2 учтено: встроенные
+   функции не добавляют кадра, их локальные — внутри 160 Б main / 96 Б f_open / 32 Б disk_write):
 
   A1 — запись блока + сбой L0 (худшая ветка f_write):
-     main 160 → write_ring_block 32 → f_write 56 → sync_window 24 → put_fat 32
-       → disk_write 32 → bsp_sdio_wait_transfer 16 → bsp_sdio_abort_recover 16
-       → HAL_SD_MspInit 80 → HAL_GPIO_Init 56                                   = 472
-     (вариант той же ветки без put_fat: 440; ветка HAL_SD_WriteBlocks_DMA 56 +
-      HAL_DMA_Start_IT 16 вместо MspInit: 392)
+     main 160 → write_ring_block 32 → f_write 56 → disk_write 32 (внутри sd_write_once)
+       → bsp_sdio_wait_transfer 16 → bsp_sdio_abort_recover 16
+       → HAL_SD_MspInit 80 → HAL_GPIO_Init 56                                    = 416
+     (ветка HAL_SD_Abort_IT 16 вместо MspInit: 376; ветка HAL_SD_WriteBlocks_DMA 56 +
+      HAL_DMA_Start_IT 16 вместо MspInit: 312)
 
   A2 — старт сессии (один проход каталога + f_open):
-     main 160 → f_open 96 → follow_path 40 → dir_read 16 → dir_next 40
-       → dir_sdi 16 → move_window 16 → disk_read 24 → HAL_SD_ReadBlocks_DMA 56
-       → HAL_DMA_Start_IT 16                                                    = 480
-     (ветка f_opendir 32 + validate 16 + check_fs 8 + move_window 16 + disk_read 24: 320;
-      ветка dir_register 16 + dir_next 40: 400; L1: f_lseek 48 + … < 300)
+     main 160 → f_open 96 → follow_path 40 → dir_next 40 → disk_read 24
+       → HAL_SD_ReadBlocks_DMA 56 → HAL_DMA_Start_IT 16                          = 416
+     (ветка f_opendir 32 + validate 16 + check_fs 8 + disk_read 24 +
+      HAL_SD_ReadBlocks_DMA 56 + HAL_DMA_Start_IT 16: 384; ветка dir_register 16: 432;
+      L1: f_lseek 32 + … < 300)
 
   A3 — BOOT, инициализация карты:
      main 160 → bsp_sdio_init 48 → HAL_SD_Init 8 → HAL_SD_InitCard 120
-       → SDMMC_GetCmdResp1 4 → SDIO_SendCommand 8                               = 348
-     (ветка HAL_SD_MspInit 80 → HAL_GPIO_Init 56 → HAL_DMA_Init 24: 376)
-     ветка f_mount 32 → find_volume 40 → move_window 16 → disk_read 24
-       → HAL_SD_ReadBlocks_DMA 56 → HAL_DMA_Start_IT 16: 344
+       → SD_FindSCR 56 → SDMMC_GetCmdResp1 4 → SDIO_SendCommand 8                = 404
+     (ветка HAL_SD_MspInit 80 → HAL_GPIO_Init 56 → HAL_DMA_Init 24: 352)
+     ветка f_mount 32 → find_volume 40 → disk_read 24 → HAL_SD_ReadBlocks_DMA 56
+       → HAL_DMA_Start_IT 16: 376
 
   A4 — вычитка датчика из главного цикла:
      main 160 → bsp_capture_start_dma 48 → HAL_SPI_Transmit 32
-       → SPI_EndRxTxTransaction 40 → SPI_WaitFlagStateUntilTimeout 40           = 320
+       → SPI_EndRxTxTransaction 40 → SPI_WaitFlagStateUntilTimeout 40            = 320
 
-  Худшая цепочка потока: 480 Б (A2; A1 = 472 в том же порядке величины).
+  A5 — HAL_SD_GetCardStatus (вызывается из boot-проверки fs.csize / состояния карты):
+     main 160 → HAL_SD_GetCardStatus 120 → SDMMC_CmdSendStatus 0                 = 280
+
+  Худшая цепочка потока: 416 Б (A1 = A2).
   Плюс старт: Reset_Handler → __libc_init_array → main (libc, .su не покрывает) —
-  консервативно 32 Б.  Итого поток: 512 Б.
+  консервативно 32 Б.  Итого поток: 448 Б.
 
 B) Вложенность прерываний поверх потока (Cortex-M4, preempt-уровни этой прошивки:
    DMA2_Stream0 / DMA2_Stream3 / DMA2_Stream6 = 5; EXTI9_5 / SPI1 / SDIO / TIM2 = 6;
@@ -158,7 +170,7 @@ B) Вложенность прерываний поверх потока (Cortex
 
   B2 — вложенный обработчик (preempt 5), худший кадр:
      DMA2_Stream6_IRQHandler 8 → HAL_DMA_IRQHandler 32 → SD_DMAError 8
-       → SD_DMATxAbort 8 → HAL_SD_Abort_IT 8                                    = 64
+       → SD_DMATxAbort 8 → HAL_SD_Abort_IT 16                                    = 72
      (DMA2_Stream0 8 → bsp_capture_parse_fifo 24 → ring_push_sample 20 = 52;
       DMA2_Stream3 8 → HAL_DMA_IRQHandler 32 = 40 — колбэки HAL SPI не назначены,
       потоки SPI1 запускаются своим HAL_DMA_Start_IT, src/bsp_capture.c:399,410)
@@ -168,43 +180,50 @@ B) Вложенность прерываний поверх потока (Cortex
   disassembly образа — 0 FP-инструкций (проверено objdump по firmware.elf), т.е. lazy
   FP-состояние (FPCCR.ASPEN/LSPEN) никогда не активируется.
 
-  Итого B: 32 (вход в level-6) + 56 + 32 (вход в level-5) + 64 = 184 Б.
+  Итого B: 32 (вход в level-6) + 56 + 32 (вход в level-5) + 72 = 192 Б.
    пессимистичный вариант с HardFault/NMI поверх (фиксированные уровни −3/−2) —
-   ещё +32 Б = 216 Б; вариант «если бы FP-фрейм когда-нибудь появился»
+   ещё +32 Б = 224 Б; вариант «если бы FP-фрейм когда-нибудь появился»
    +2 x 68 = +136 Б.
 
 C) Пик MSP (release):
-     поток            512 Б  (480 цепочка + 32 старт)
-   + вложенные ISR    184 Б  (2 обработчика + 2 аппаратных фрейма)
+     поток            448 Б  (416 цепочка + 32 старт)
+   + вложенные ISR    192 Б  (2 обработчика + 2 аппаратных фрейма)
    -------------------------
-     пик              696 Б  <  _Min_Stack_Size 4096 Б   (запас 3400 Б, 17.0 % резерва)
-   худший пессимистичный вариант (HardFault + FP-фреймы): 696 + 32 + 136 = 864 Б,
-   всё ещё 21.1 % резерва.
+     пик              640 Б  <  _Min_Stack_Size 4096 Б   (запас 3456 Б, 15.6 % резерва)
+   худший пессимистичный вариант (HardFault + FP-фреймы): 640 + 32 + 136 = 808 Б,
+   всё ещё 19.7 % резерва.
 
 D) Пик MSP (debug, -Og): цепочка потока
-     main 32 → start_recording 24 → open_next_log_file 96 → f_readdir 24
-       → dir_read 24 → dir_next 32 → dir_sdi 24 → move_window 16 → disk_read 24
-       → HAL_SD_ReadBlocks_DMA 48 → HAL_DMA_Start_IT 16                        = 360
+     main 32 → start_recording 24 → open_next_log_file 96 → f_open 96 → follow_path 24
+       → dir_next 32 → dir_sdi 24 → disk_read 24 → HAL_SD_ReadBlocks_DMA 48
+       → HAL_DMA_Start_IT 16                                                     = 416
    (ветка записи: main 32 → write_ring_block 32 → f_write 56 → sync_window 24
-      → put_fat 32 → disk_write 24 → sd_write_once 24 → bsp_sdio_wait_transfer 16
-      → bsp_sdio_abort_recover 16 → HAL_SD_MspInit 80 → HAL_GPIO_Init 24       = 344)
-   + старт 32 + вложенные ISR (56 + 32 + 64 + 32 = 184) = 576 Б < 4096 Б (14.1 %).
+      → put_fat 32 → disk_write 24 → bsp_sdio_wait_transfer 16
+      → bsp_sdio_abort_recover 16 → HAL_SD_MspInit 80 → HAL_GPIO_Init 24         = 340)
+   (ветка BOOT: main 32 → bsp_sdio_init 32 → HAL_SD_Init 8 → HAL_SD_InitCard 56
+      → SD_FindSCR 56 → SDMMC_GetCmdResp1 16: 200)
+   + старт 32 + вложенные ISR (56 + 32 + 64 + 32 = 184) = 640 Б < 4096 Б (15.6 %).
+   (вложенный кадр B2 в debug: HAL_SD_Abort_IT 8 → итог B = 184 Б.)
 
-Вывод этапа D1.6: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
-сборок: 696 Б (release) и 576 Б (debug) против резерва 4096 Б. Прежнее замечание
-(«сумма .su = 5688 Б больше резерва, доказательства нет») снято: сумма .su — не пик,
-она складывает mutually exclusive ветки; пик считается по худшей цепочке + вложенность
+Вывод этапа D1.8: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
+сборок: 640 Б (release) и 640 Б (debug) против резерва 4096 Б — после пересчёта кадров
+по .su текущей сборки. Прежние цифры D1.6 (696 / 576 Б) перекрыты: в release они
+держались на отдельных неинлайнированных кадрах FatFs (sync_window / put_fat / dir_read /
+dir_sdi / move_window), которых в сборке D1.8 нет, зато в цепочке появился неинлайнированный
+SD_FindSCR 56 Б внутри HAL_SD_InitCard (в обеих сборках). Сумма .su по-прежнему НЕ является
+пиком: она складывает mutually exclusive ветки; пик считается по худшей цепочке + вложенность
 ISR (уровни 5 и 6 дают ровно два обработчика).
 
 Оговорки, обязательные к пересмотру на следующих этапах:
   * расчёт держится на инлайнинге -O2 (open_next_log_file / stop_recording /
-    recover_session / card_removed_halt внутри main). D1.2 (ISR-производитель)
-    перенесёт вычитку в прерывания уровня 5/6 и добавит кадры ВНУТРЬ ISR-цепочки —
-    после D1.2 расчёт обязан быть повторен этим же методом;
+    recover_session / card_removed_halt внутри main; sync_window / put_fat / dir_read /
+    dir_sdi / move_window внутри FatFs; sd_write_once внутри disk_write). D1.2
+    (ISR-производитель) перенесёт вычитку в прерывания уровня 5/6 и добавит кадры
+    ВНУТРЬ ISR-цепочки — после D1.2 расчёт обязан быть повторен этим же методом;
   * libc-функции (.su не покрывают) в образе представлены только
     __libc_init_array и _sbrk (syscalls.c): цепочки printf/vsnprintf в образе нет —
     форматтер UART собственный (uart_fmt/uart_fmt_putu, src/bsp_uart.c:113), что и
     позволяет держать бюджет стека;
-  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000d00..0x2001235C):
+  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000d00..0x20012358):
     в ring_buf, log_file_header, FATFS.win, FIL.buf, spi_rx_buf, g_tx_dummy —
     проявится порчей данных, а не падением (Docs/01 §5.1).

@@ -66,14 +66,16 @@
 /  f_mkfs() в прошивке не используется -> экономия ~4 КБ flash. */
 
 
-#define	_USE_FASTSEEK	1
-/* This option switches fast seek function. (0:Disable or 1:Enable) */
+#define	_USE_FASTSEEK	0
+/* This option switches fast seek function. (0:Disable or 1:Enable)
+/  SDloggerV4: файл пишется последовательным appending, навигация по кластерам
+/  не требуется -> выключено (Docs/01 §4.3, этап D1.8). */
 
 
-#define	_USE_EXPAND		1
+#define	_USE_EXPAND		0
 /* This option switches f_expand function. (0:Disable or 1:Enable)
-/  Включена: под VLOG-файл заранее выделяются кластеры (f_expand), чтобы
-/  f_write() на ходу не растягивал FAT и не давал длинных пауз карты. */
+/  SDloggerV4: f_expand() не вызывается нигде -> выключено (Docs/01 §4.3,
+/  этап D1.8). Предвыделение кластер под VLOG не используется (Docs/03 §2.1). */
 
 
 #define _USE_CHMOD		0
