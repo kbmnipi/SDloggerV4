@@ -13,17 +13,17 @@
 #include "bsp_sdio.h"
 #include "drv_bmi160.h"
 
-/* Фронт INT1 (PB5), конец приёма FIFO по DMA и страховочный тик TIM2 —
-   единственные данные, которые прерывания передают главному циклу.
-   Сбрасывает их main.c. */
-volatile bool g_int1_triggered;
-volatile bool g_dma_done;
-volatile bool g_tim2_poll_flag;
+/* D1.2a (Docs/05 §2.1): прежние флаги g_int1_triggered / g_tim2_poll_flag /
+   g_dma_done удалены — производитель теперь НЕ сообщает событиям главному
+   циклу, а выполняет вычитку сам в этих обработчиках
+   (bsp_capture_service_from_isr(), bsp_capture.c). Единственное, что
+   прерывания передают главному циклу: счётчики ошибок захвата и флаг
+   отложенного сброса g_capture_reset_req (Docs/02 §4 «Сброс при сбое»). */
 
 /* Сколько РАЗ фронт INT1 вообще случилось (диагностика этапа M1): считается
    в EXTI9_5_IRQHandler по флагам линии 5. 0 при реально растущем счётчике
    ошибок захвата = датчик не поднимает FWM (конфиг FIFO/INT не прошёл или линия
-   PB5 не в том режиме); >0 = прерывания идут, ломается запуск DMA/SPI.
+   PB5 не в том режиме); >0 = прерывания идут, ломается путь запуска DMA/SPI.
    Наружу — bsp_capture_int1_count() (bsp_capture.c). */
 volatile uint32_t g_int1_count;
 
@@ -87,8 +87,15 @@ void HardFault_Handler(void)
 /**
  * PB5 = BMI160 INT1 — порог заполнения FIFO (FWM), Active HIGH (Docs/01 §2,
  * Docs/02 §3: INT_MAP_1 = 0x40, INT_OUT_CTRL = 0x0A).
- * Обработчик только поднимает флаг: вычитку запускает главный цикл, чтобы
- * прерывание датчика оставалось коротким и не мешало DMA SDIO.
+ *
+ * D1.2a (Docs/05 §2.1): обработчик — часть производителя. После снятия флага
+ * линии он сам запускает вычитку bsp_capture_service_from_isr(spi_rx_buf,
+ * fresh): Quiesce -> bounded poll FIFO_LENGTH -> 0xA4 прямым DR -> DMA.
+ * Ни HAL_GetTick(), ни HAL_Delay(), ни HAL_SPI_* здесь не вызывается
+ * (Docs/02 §4 «Ограничение контекста ISR», TICK_INT_PRIORITY = 0x0F).
+ * Gate g_dma_busy / g_capture_reset_req и лимит drain-цепочки (4) держит
+ * bsp_capture.c; прерывание остаётся коротким в штатном пути (SPI-такт
+ * bounded poll — только при зависшей линии).
  *
  * Обрабатываем СТРОГО линию 5: линии 6..9 принадлежат будущим узлам, их
  * флаги снимает только их собственный обработчик — иначе мы тихо украдем
@@ -98,9 +105,10 @@ void EXTI9_5_IRQHandler(void)
 {
     /* EXTI_PR: запись 1 в бит снимает флаг */
     if ((EXTI->PR & IT_EXTI_INT1_LINE) != 0u) {
-        g_int1_triggered = true;
         g_int1_count++;
         EXTI->PR = IT_EXTI_INT1_LINE;
+
+        bsp_capture_service_from_isr(bsp_capture_spi_buffer(), true);
     }
 }
 
@@ -109,6 +117,21 @@ void EXTI9_5_IRQHandler(void)
  * Флаги снимаем сами (HAL_DMA_IRQHandler здесь не вызывается), State обоих
  * потоков приводим в READY — иначе следующий HAL_DMA_Start_IT() вернёт
  * HAL_ERROR.
+ *
+ * D1.2a (Docs/02 §4 «Правило слива», Docs/05 §2.1): после TC этот обработчик
+ * — продолжение производителя: разбор пакета (bsp_capture_parse_last_packet)
+ * и САМОСТОЯТЕЛЬНЫЙ перезапуск вычитки (bsp_capture_service_from_isr,
+ * fresh_event = false) в ту же g_spi_rx_buf, пока fifo_bytes >= 7, но не более
+ * BSP_CAPTURE_DRAIN_MAX_RESTARTS (4) транзакций за одно входе прерывания.
+ * Прерывание потока 0 имеет preempt 5 — выше EXTI/TIM2 (preempt 6), поэтому
+ * входе TC никто не конкурентен, и счётчик цепочки (bsp_capture.c) не требует
+ * критической секции. Никаких HAL_GetTick()/HAL_Delay()/HAL_SPI_* на этом
+ * пути нет (Docs/02 §4 «Ограничение контекста ISR»).
+ * Hardware error потока (TE/FE/DME): транзакция сорвана извне — цепочку НЕ
+ * продолжаем: bsp_capture_hw_error_reset() закрывает транзакцию (CS = 1,
+ * quiesce, снятие pending/флагов) и ставит g_capture_reset_req — отложенный
+ * CMD (0x7E) = 0xB0 выполняет main (Docs/02 §4 «Сброс при сбое SPI/DMA»);
+ * код 3 (bsp_capture_error_raise) остаётся кодом последней ошибки.
  */
 void DMA2_Stream0_IRQHandler(void)
 {
@@ -117,21 +140,16 @@ void DMA2_Stream0_IRQHandler(void)
     g_dma_busy = false;
 
     /* Ошибки — до TC: transfer/direct-mode/FIFO error. Пакет потерян, но
-       главный цикл не должен остаться ждать g_dma_done, а SPI1 — вечно
-       держать запрос DMA и опущенный CS посреди окна FIFO_DATA. */
+       SPI1 не должен вечно держать запрос DMA и опущенный CS посреди окна
+       FIFO_DATA (Docs/02 §4 п.1, п.7). */
     if ((DMA2->LISR & (DMA_LISR_TEIF0 | DMA_LISR_FEIF0 | DMA_LISR_DMEIF0)) != 0u) {
+        bsp_capture_hw_error_reset();
         bsp_capture_error_raise();
-        /* DMA2_LIFCR: запись 1 в бит Cxxx снимает флаг потока */
-        DMA2->LIFCR = IT_DMA_S0_FLAGS;
-        bsp_capture_dma_complete();
-        bsp_capture_rx_dma_handle()->State = HAL_DMA_STATE_READY;
-        bsp_capture_tx_dma_handle()->State = HAL_DMA_STATE_READY;
         return;
     }
 
     if ((DMA2->LISR & DMA_LISR_TCIF0) != 0u) {
         DMA2->LIFCR = IT_DMA_S0_FLAGS;
-        g_dma_done = true;
 
         /* Снимает DMA-запросы SPI1 и поднимает CS = 1 — конец транзакции BMI160 */
         bsp_capture_dma_complete();
@@ -139,19 +157,25 @@ void DMA2_Stream0_IRQHandler(void)
         bsp_capture_rx_dma_handle()->State = HAL_DMA_STATE_READY;
         bsp_capture_tx_dma_handle()->State = HAL_DMA_STATE_READY;
 
-        /* Разбор пакета в этом же прерывании (Docs/05 §2 п.1): главный цикл не
-           должен успеть перезапустить вычитку в spi_rx_buf поверх неразобранных
-           байтов (аудит M1, BUG-2). */
+        /* Разбор пакета в этом же прерывании (Docs/05 §2 п.1): перезапуск
+           вычитки в тот же spi_rx_buf обязан видеть разобранные байты
+           (аудит M1, BUG-2). */
         bsp_capture_parse_last_packet();
+
+        /* Drain (Docs/02 §4 «Правило слива», D1.2a): ISR сам перечитывает
+           FIFO_LENGTH и перезапускает вычитку, пока fifo_bytes >= 7
+           (лимит 4 — в bsp_capture_service_from_isr). Страховка TIM2
+           добирает остаток, если цепочка завершилась по лимиту. */
+        bsp_capture_service_from_isr(bsp_capture_spi_buffer(), false);
     }
 }
 
 /* ---- обработчики периферии ----
-   Работают (NVIC включён самой прошивкой): EXTI9_5_IRQn и DMA2_Stream0_IRQn
-   (INT1 датчика и SPI1_RX, bsp_capture.c), DMA2_Stream3_IRQn (SPI1_TX,
+   Работают (NVIC включён самой прошивкой): EXTI9_5_IRQn, DMA2_Stream0_IRQn и
+   TIM2_IRQn — производитель D1.2a (INT1 датчика, TC-цепочка drain, страховка
+   10 мс + watchdog транзакции; bsp_capture.c), DMA2_Stream3_IRQn (SPI1_TX,
    bsp_capture.c), SPI1_IRQn (ошибки шины датчика, bsp_capture.c),
-   TIM2_IRQn (страховочный опрос 10 мс, main.c), SDIO_IRQn и DMA2_Stream6_IRQn
-   (запись на карту, bsp_sdio.c).
+   SDIO_IRQn и DMA2_Stream6_IRQn (запись на карту, bsp_sdio.c).
    Заглушками остались DMA1_Stream2_IRQn и DMA1_Stream3_IRQn: альтернативная
    по RM0090 пара SPI1_RX/SPI1_TX, которую прошивка не использует и NVIC которых
    не включён. Вектор обязан существовать: случайный флаговый сброс не должен
@@ -180,10 +204,28 @@ void DMA2_Stream6_IRQHandler(void)
 }
 
 /**
- * TIM2 — страховочный опрос датчика: флаг каждые 10 мс (Docs/01 §3: APB1-таймер
- * 84 МГц, PSC = 83 -> 1 МГц; Docs/02 §4 "Страховка по таймеру (10 мс)").
- * Обработчик только поднимает g_tim2_poll_flag — вычитку запускает главный цикл,
- * прерывание таймера обязано оставаться коротким.
+ * TIM2 — производитель, вторая роль (Docs/02 §4 «Страховка по таймеру»,
+ * Docs/05 §2.1, этап D1.2a): update каждые 10 мс (Docs/01 §3: APB1-таймер
+ * 84 МГц, PSC = 83 -> 1 МГц, ARR = 9999). Тот же preempt-уровень 6, что
+ * EXTI INT1 (src/main.c TIM2_PREEMPT_PRIORITY, src/bsp_capture.c
+ * CAPTURE_EXTI_PREEMPT_PRIORITY), обработчик выполняет ДВЕ вещи:
+ *
+ * 1) Watchdog зависшей транзакции (Docs/02 §4 п.7, находка B3): при
+ *    g_dma_busy считает тики; >= 2 тика (~20 мс против < 1 мс штатных 252 Б)
+ *    — транзакция признана зависшей -> bsp_capture_dma_timeout_abort():
+ *    abort потоков, CS = 1, код 11, рост счётчика ошибок,
+ *    g_capture_reset_req = true. Сам HAL_Delay(20) + CMD (0x7E) = 0xB0 —
+ *    вне ISR, в main (Docs/02 §4 «Сброс при сбое SPI/DMA»).
+ *
+ * 2) Страховочный опрос: если транзакции нет и сброс не запрошен — та же
+ *    процедура производителя bsp_capture_service_from_isr(fresh), что у EXTI:
+ *    закрытый/потерянный фронт EXTI не должен останавливать захват.
+ *    Условие страховки — только fifo_bytes >= 7 («Правило слива» при этом
+ *    ограничен лимитом цепочки 4).
+ *
+ * Главный цикл FIFO_LENGTH больше не опрашивает (Docs/05 §2.1). Прежний
+ * g_tim2_poll_flag удалён (D1.2a). Обращений к HAL_GetTick(), HAL_Delay(),
+ * HAL_SPI_* в этом ISR нет.
  *
  * TIM_SR (RM0090 §28.3.3): флаг снимается записью 0 в его бит, запись 1 —
  * не изменяет. Обнуление всего регистра ("TIM2->SR = 0") стирает и флаги
@@ -196,7 +238,14 @@ void TIM2_IRQHandler(void)
     uint32_t sr = TIM2->SR;
 
     if ((sr & TIM_SR_UIF) != 0u) {
-        g_tim2_poll_flag = true;
+        if (g_dma_busy) {
+            /* Watchdog транзакции (Docs/02 §4 п.7): штатный приём 252 Б
+               на 5.25 МГц занимает < 1 мс, второй тик busy = нереальный срок */
+            bsp_capture_dma_timeout_watchdog_tick();
+        } else {
+            /* Страховка потерянного фронта INT1: та же процедура производителя */
+            bsp_capture_service_from_isr(bsp_capture_spi_buffer(), true);
+        }
     }
 
     TIM2->SR = (uint32_t)~(TIM_SR_UIF | TIM_SR_CC1IF);

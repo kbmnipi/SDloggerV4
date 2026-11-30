@@ -1,10 +1,24 @@
 /**
  * bsp_capture.c — захват сырых байтов FIFO BMI160 по SPI1 DMA (Docs/02 §4, Docs/03 §1).
  *
+ * ПРОИЗВОДИТЕЛЬ ПОЛНОСТЬЮ В ПРЕРЫВАНИЯХ (Docs/05 §2.1, этап D1.2a):
+ *   EXTI9_5_IRQHandler (PB5), DMA2_Stream0_IRQHandler (TC, drain-цепочка)
+ *   и TIM2_IRQHandler (10 мс: страховка + watchdog зависшей транзакции)
+ *   вызывают bsp_capture_service_from_isr() -> bsp_capture_start_dma_isr().
+ *   Главный цикл НЕ читает FIFO_LENGTH, НЕ делает Quiesce и НЕ запускает
+ *   потоки; он только обслуживает отложенный сброс g_capture_reset_req
+ *   (CMD (0x7E) = 0xB0 + 20 мс, Docs/02 §4 «Сброс при сбое SPI/DMA»).
+ *   Внутри ISR-производителя нет HAL_GetTick()/HAL_Delay()/HAL_SPI_*
+ *   (Docs/02 §4 «Ограничение контекста ISR», TICK_INT_PRIORITY = 0x0F):
+ *   опрос FIFO_LENGTH и командный байт 0xA4 — прямыми регистрами SPI1
+ *   с фиксированным числом итераций (drv_bmi160.c, D1.2a). HAL_DMA_* в ISR
+ *   допустимы: они не обращаются к SysTick (проверено по исходникам HAL
+ *   1.28.3: tick-таймауты есть только в HAL_SPI_* и HAL_SD_*).
+ *
  * Транзакция вычитки (одна, непрерывная, пока CS = 0) — порядок Docs/02 §4 п.1..4:
  *   1. Quiesce (п.1): потоки остановлены, SPI1->CR2 RXDMAEN/TXDMAEN сброшены, SPI1->DR пуст.
- *   2. FIFO_LENGTH_0..1 (0x22..0x23) опросом (п.2) -> fifo_bytes; SENSOR_OVR >= 1015 (п.3).
- *   3. CS (PA4) = 0 и одиночный байт 0xA4 (0x80 | 0x24) опросом — открывается окно FIFO_DATA.
+ *   2. FIFO_LENGTH_0..1 (0x22..0x23) bounded poll (п.2) -> fifo_bytes; SENSOR_OVR >= 1015 (п.3).
+ *   3. CS (PA4) = 0 и одиночный байт 0xA4 (0x80 | 0x24) прямым DR — открывается окно FIFO_DATA.
  *   4. DMA2 Stream 0/CH3: SPI1->DR -> dest_buf (N байт, N = min(fifo_bytes, 252), кратно 7) (п.4).
  *   5. DMA2 Stream 3/CH3: массив dummy-байтов -> SPI1->DR (N байт) — тактовые импульсы.
  *   6. TC потока приёма (stm32f4xx_it.c) -> bsp_capture_dma_complete() -> CS = 1.
@@ -12,10 +26,23 @@
  * Разбор принятых байтов (заголовки 0x84/0x80/0x40, кольцевой буфер) выполняется
  * В прерывании завершения приёма: DMA2_Stream0_IRQHandler -> 
  * bsp_capture_parse_last_packet() (Docs/05 §2 п.1). Только так пакет успевает
- * попасть в кольцо до того, как главный цикл перезапустит DMA в тот же буфер.
+ * попасть в кольцо до того, как ISR-цепочка перезапустит DMA в тот же буфер.
  *
- * Длина вычитки определяется внутри bsp_capture_start_dma(): FIFO_LENGTH
- * читается сразу после Quiesce (Docs/02 §4 п.1..4), вызывающий длину не задаёт.
+ * Drain (Docs/02 §4 «Правило слива», находка A33): после TC приёма ISR сам
+ * перечитывает FIFO_LENGTH и перезапускает вычитку, пока fifo_bytes >= 7,
+ * НО не более BSP_CAPTURE_DRAIN_MAX_RESTARTS (4) перезапусков подряд за одно
+ * входе прерывания (Docs/02 §4 D1.2a): 4 x 252 Б покрывают весь FIFO 1024 Б,
+ * а зависшая MISO (fifo_bytes = 0x7FF навсегда) не может удержать drain вечно.
+ *
+ * Таймаут транзакции (Docs/02 §4 п.7, находка B3): TIM2 считает тики при
+ * g_dma_busy; >= CAPTURE_DMA_TIMEOUT_TICKS (2 тика = ~20 мс против < 1 мс
+ * штатных 252 Б) — транзакция признана зависшей: потоки abort, CS = 1,
+ * код 11, g_capture_reset_req = true -> main делает CMD = 0xB0.
+ *
+ * Длина вычитки определяется внутри модуля: FIFO_LENGTH читается сразу после
+ * Quiesce (Docs/02 §4 п.1..4), вызывающий длину не задаёт.
+ * bsp_capture_start_dma() (HAL-путь с таймаутами) остаётся ТОЛЬКО для BOOT
+ * и ручных отладочных вычиток — из ISR производителя вызывать запрещено.
  */
 
 #include "bsp_capture.h"
@@ -48,9 +75,23 @@
 #define BMI160_CMD_READ_FIFO_DATA 0xA4u
 #define CAPTURE_DUMMY_BYTE 0xFFu
 
-#define CAPTURE_SPI_TIMEOUT_MS 10u
+/* HAL-таймаут вычитки (CAPTURE_SPI_TIMEOUT_MS) удалён на D1.2a: командный
+   байт обеих версий (BOOT и ISR) идёт bounded poll прямыми регистрами,
+   HAL_SPI_Transmit в пути захвата больше не вызывается. */
 /* Ждём сброса бита EN потока: заведомо больше времени последней памяти/DMA операции */
 #define CAPTURE_DISABLE_GUARD 200000u
+
+/* Docs/02 §4 «Правило слива» (D1.2a): лимит перезапусков drain-цепочки —
+   BSP_CAPTURE_DRAIN_MAX_RESTARTS в bsp_capture.h (4 x 252 Б покрывают весь
+   FIFO 1024 Б; без лимита зависшая MISO, fifo_bytes = 0x7FF, не завершает
+   drain никогда). */
+
+/* Docs/02 §4 п.7, находка B3 (D1.2a): транзакция обязана иметь таймаут у
+   самой себя. Штатный приём 252 Б на 5.25 МГц занимает < 1 мс, TIM2 тикает
+   каждые 10 мс (Docs/01 §3), поэтому >= 2 тика busy = транзакция зависла
+   (MODF/обрыв MISO: ни TC, ни TE не приходят, CS остаётся LOW, gate
+   отбивает все последующие запуски). */
+#define CAPTURE_DMA_TIMEOUT_TICKS 2u
 
 /* Флаги потока 0 (LIFCR) и потока 3 (LIFCR) — RM0090 DMA_LISR */
 #define CAPTURE_RX_DMA_FLAGS                                                                                   \
@@ -72,6 +113,13 @@ static DMA_HandleTypeDef g_hdma_spi1_tx;
    DMA-буфер -> обязателен D1 SRAM (Docs/01 §5). */
 static uint8_t g_tx_dummy[BSP_CAPTURE_MAX_LEN] __attribute__((section(".d1ram"), aligned(4)));
 
+/* Приёмный буфер DMA-вычитки FIFO_DATA (Docs/01 §5.1: spi_rx_buf[256], D1 SRAM,
+   aligned 4 — пишет DMA2 Stream0). С D1.2a живёт в модуле захвата: производитель
+   исполняется в прерываниях (stm32f4xx_it.c), а main() больше не участвует в
+   вычитке и не передаёт буфер (Docs/05 §2.1). Наружу — только через
+   bsp_capture_spi_buffer() (BOOT/отладочные вызовы bsp_capture_start_dma()). */
+static uint8_t g_spi_rx_buf[BSP_CAPTURE_BUF_SIZE] __attribute__((section(".d1ram"), aligned(4)));
+
 static volatile uint32_t g_capture_errors;
 static volatile uint32_t g_capture_skip_frames;
 
@@ -88,20 +136,23 @@ static volatile uint32_t g_last_capture_error;
 static volatile uint16_t g_capture_last_fifo_len;
 
 /* Коды capture_fail():
-   1  — HAL_SPI_Transmit (командный байт 0xA4, CS = 0) не прошёл (timeout)
+   1  — командный байт 0xA4 не прошёл (BOOT-путь: HAL_SPI_Transmit timeout;
+        ISR-путь: bounded poll исчерпал DRV_BMI160_SPI_SPIN_LIMIT)
    2  — HAL_DMA_Start_IT отказал (RX- или TX-поток: HAL_BUSY/HAL_ERROR)
    3  — аппаратная ошибка DMA-потока (TEIF/FEIF/DMEIF потока 0,
         DMA2_Stream0_IRQHandler -> bsp_capture_error_raise(), stm32f4xx_it.c)
    4  — ring_push_sample: авария состояния кольца (счётчик сэмплов вышел за
       680). Переполнение кольца сюда НЕ попадает: оно возвращает true и
-      растёт ring_overflow_count() (Docs/05 §2.2, находка B5)
+       растёт ring_overflow_count() (Docs/05 §2.2, находка B5)
    5  — bsp_capture_start_dma(dest_buf == NULL)
    6  — Quiesce: бит EN потока не сбросился за CAPTURE_DISABLE_GUARD
-   7  — drv_bmi160_get_fifo_length вернул 0xFFFF (SPI1-чтение 0x22..0x23
-        сбой/таймаут)
+   7  — FIFO_LENGTH вернул 0xFFFF (SPI1-чтение 0x22..0x23 сбой/таймаут;
+        BOOT — HAL-версия, ISR — bounded poll drv_bmi160_get_fifo_length_isr)
    8  — HAL_DMA_Init() на потоках захвата не прошёл (этап init)
    9  — TC потока 0 без принятой транзакции (dest/len не установлены)
-   10 — bsp_capture_parse_fifo: buf == NULL || len == 0 */
+   10 — bsp_capture_parse_fifo: buf == NULL || len == 0
+   11 — (D1.2a) транзакция зависла: TIM2 watchdog CAPTURE_DMA_TIMEOUT_TICKS
+        тиков при g_dma_busy (находка B3) -> abort + g_capture_reset_req */
 #define CAPTURE_ERR_SPI_CMD_TX 1u
 #define CAPTURE_ERR_DMA_START 2u
 #define CAPTURE_ERR_DMA_HW 3u
@@ -112,6 +163,7 @@ static volatile uint16_t g_capture_last_fifo_len;
 #define CAPTURE_ERR_DMA_INIT 8u
 #define CAPTURE_ERR_TC_NO_TXN 9u
 #define CAPTURE_ERR_PARSE_ARGS 10u
+#define CAPTURE_ERR_DMA_TIMEOUT 11u
 
 /* SENSOR_OVR: FIFO датчика >= 1015 байт (Docs/02 §4 п.3). Счётчик живёт здесь,
    наружу — bsp_capture_sensor_ovr_count(); войдёт в заголовок блока VLOG
@@ -123,9 +175,28 @@ static volatile uint32_t g_capture_sensor_ovr;
 static uint8_t *g_capture_dest;
 static uint16_t g_capture_accepted_len;
 
-/* Вычитка в полёте: ставит bsp_capture_start_dma(), снимает
-   DMA2_Stream0_IRQHandler (TC или ошибка). См. bsp_capture.h */
+/* Вычитка в полёте: ставит bsp_capture_start_dma() / bsp_capture_start_dma_isr(),
+   снимает DMA2_Stream0_IRQHandler (TC или ошибка) или TIM2-watchdog
+   (bsp_capture_dma_timeout_abort()). См. bsp_capture.h */
 volatile bool g_dma_busy = false;
+
+/* Отложенный сброс конвейера (Docs/02 §4 «Сброс при сбое SPI/DMA», D1.2a):
+   ставит ISR (таймаут транзакции код 11 или hardware error потока), снимает
+   main() после CMD (0x7E) = 0xB0 + 20 мс. Пока true, производитель (оба
+   EXTI9_5 и TIM2 + drain-цепочка) заперт: ISR не имеет права выполнять
+   HAL_Delay(20), поэтому сброс выполняет главный цикл, а ISR только
+   выставляет флаг и останавливает конвейер. */
+volatile bool g_capture_reset_req = false;
+
+/* Тики TIM2, проведённые с g_dma_busy = true (Docs/02 §4 п.7, находка B3).
+   Ставит/считает TIM2_IRQHandler, обнуляют TC/ошибка потока 0 и abort. */
+static volatile uint8_t g_dma_stuck_ticks;
+
+/* Перезапуски drain-цепочки подряд (Docs/02 §4 «Правило слива»). Обнуляется
+   при свежем событии производителя (входе EXTI9_5/TIM2) и при abort;
+   bsp_capture_service_from_isr() не делает больше BSP_CAPTURE_DRAIN_MAX_RESTARTS
+   циклов CS=0..CS=1 на одно входе прерывания. */
+static uint8_t g_drain_chain_count;
 
 static void capture_fail(uint32_t code)
 {
@@ -194,6 +265,44 @@ static void capture_flush_spi_rx(void)
             break;
         }
     }
+}
+
+/**
+ * Direct-register SPI1: один байт (командный) full-duplex с ограниченным
+ * числом попыток — ISR-безопасный путь (Docs/02 §4 «Ограничение контекста
+ * ISR», этап D1.2a). Тот же порядок фаз, что bmi160_xfer_bounded() в
+ * drv_bmi160.c: TXE -> DR -> RXNE (чтение DR снимает RXNE/OVR) -> BSY = 0.
+ * Ответный байт датчика на командном такте здесь не принимается осознанно:
+ * его выгребает capture_flush_spi_rx() ДО запуска RX DMA (Docs/02 §4 п.6,
+ * находка A11). Командный такт обязан завершиться до подъёма RXDMAEN/TXDMAEN.
+ */
+static bool capture_cmd_byte_isr(uint8_t cmd)
+{
+    uint32_t guard = 0u;
+
+    while ((SPI1->SR & SPI_FLAG_TXE) == 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+    SPI1->DR = cmd;
+
+    guard = 0u;
+    while ((SPI1->SR & SPI_FLAG_RXNE) == 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+    (void)SPI1->DR; /* снять RXNE/OVR от ответного байта командного такта */
+
+    guard = 0u;
+    while ((SPI1->SR & SPI_FLAG_BSY) != 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void bsp_capture_dma_init(void)
@@ -297,8 +406,6 @@ void bsp_capture_exti_init(void)
 
 bool bsp_capture_start_dma(uint8_t *dest_buf)
 {
-    SPI_HandleTypeDef *hspi = drv_bmi160_spi_handle();
-    uint8_t cmd = BMI160_CMD_READ_FIFO_DATA;
     uint16_t fifo_bytes;
     uint16_t read_len;
 
@@ -357,14 +464,17 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
     }
 
     g_dma_busy = true;
-    g_dma_done = false;
+    g_dma_stuck_ticks = 0u;
 
-    /* Docs/02 §4 п.4: CS = 0 и командный байт. HAL_SPI_Transmit() в
-       2-проводном режиме сам гасит RXNE/OVR, но его макрос читает DR -> SR —
-       наоборот относительно RM0090 (см. capture_flush_spi_rx), поэтому после
-       командного байта флешим SR -> DR сами (аудит M1, W-2). */
+    /* Docs/02 §4 п.4 (D1.2a): CS = 0 и командный байт 0xA4 — прямым
+       SPI1->DR с bounded poll (bmi160_xfer_bounded в drv_bmi160.c недоступен
+       отсюда, поэтому тот же bounded-порядок TXE -> DR -> RXNE -> BSY здесь;
+       BOOT-путь тоже переведён на прямые регистры: единый командный путь,
+       и код ISR/BOOT не расходится). HAL_SPI_Transmit больше не используется:
+       его tick-таймаут в ISR-варианте был бы запрещён, а два разных пути
+       одной команды расходятся при отладке. */
     drv_bmi160_cs_write(true);
-    if (HAL_SPI_Transmit(hspi, &cmd, 1u, CAPTURE_SPI_TIMEOUT_MS) != HAL_OK) {
+    if (!capture_cmd_byte_isr(BMI160_CMD_READ_FIFO_DATA)) {
         drv_bmi160_cs_write(false);
         capture_flush_spi_rx();
         g_dma_busy = false;
@@ -498,7 +608,7 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
 /**
  * Разбор пакета последней завершённой DMA-вычитки (Docs/05 §2 п.1).
  * Вызывается из DMA2_Stream0_IRQHandler: разбор обязан завершиться ДО того,
- * как главный цикл перезапустит вычитку в тот же spi_rx_buf (аудит M1, BUG-2).
+ * как производитель перезапустит вычитку в тот же spi_rx_buf (аудит M1, BUG-2).
  */
 void bsp_capture_parse_last_packet(void)
 {
@@ -510,6 +620,269 @@ void bsp_capture_parse_last_packet(void)
     bsp_capture_parse_fifo(g_capture_dest, g_capture_accepted_len);
 }
 
+/* ==================== D1.2a: производитель в ISR ====================
+   Ниже — путь, вызываемый ТОЛЬКО из прерываний preempt 5..6
+   (EXTI9_5 / DMA2_Stream0 TC-цепочка / TIM2). Правила Docs/02 §4
+   «Ограничение контекста ISR»: нет HAL_GetTick(), HAL_Delay(), HAL_SPI_* ;
+   опрос FIFO_LENGTH — drv_bmi160_get_fifo_length_isr() (bounded poll
+   прямыми регистрами), командный байт — capture_cmd_byte_isr() (прямой DR).
+   HAL_DMA_Start_IT допустим: в HAL 1.28.3 tick-таймауты есть только у
+   HAL_SPI_* и HAL_SD_*, у DMA-старта их нет. */
+
+static bool bsp_capture_start_dma_isr(uint8_t *dest_buf);
+
+/**
+ * Запуск пакетного чтения FIFO_DATA (0xA4) из ISR — порядок Docs/02 §4 п.1..4,
+ * только bounded-регистрами. Вызывается после Quiesce (он здесь же, п.1).
+ * Возврат false — транзакция НЕ стартовала (gate закрыт, FIFO короче одного
+ * фрейма, либо сбой bounded-SPI/Quiesce/DMA-start; сбой засчитан кодом,
+ * молчаливого отказа нет).
+ */
+static bool bsp_capture_start_dma_isr(uint8_t *dest_buf)
+{
+    uint16_t fifo_bytes;
+    uint16_t read_len;
+
+    /* Docs/02 §4 п.1: reentrancy gate + запор на время отложенного сброса */
+    if (g_dma_busy || g_capture_reset_req) {
+        return false;
+    }
+
+    if (dest_buf == NULL) {
+        capture_fail(CAPTURE_ERR_NULL_BUF);
+        return false;
+    }
+
+    /* Docs/02 §4 п.1: Quiesce — строго ДО опроса FIFO_LENGTH (находка B2) */
+    SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
+    if (!capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS) ||
+        !capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS)) {
+        capture_fail(CAPTURE_ERR_QUIESCE);
+        return false;
+    }
+    capture_flush_spi_rx();
+
+    /* Docs/02 §4 п.2..3 (D1.2a): bounded poll прямыми регистрами (0x22/0x23
+       одним циклом CS = 0); 0xFFFF = линия сдохла — явный код 7, gate закрыт */
+    fifo_bytes = drv_bmi160_get_fifo_length_isr();
+    g_capture_last_fifo_len = fifo_bytes; /* диагностический слепок и 0xFFFF, и 0 */
+    if (fifo_bytes == BMI160_FIFO_LENGTH_SPI_ERROR) {
+        capture_fail(CAPTURE_ERR_FIFO_LEN_SPI);
+        return false;
+    }
+    if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
+        g_capture_sensor_ovr++; /* Docs/02 §4 п.3: SENSOR_OVR */
+    }
+
+    /* Docs/02 §4 п.5: N = min(fifo_bytes, 252), округление ВНИЗ до кратного 7;
+       остаток 1..6 байт остаётся в FIFO и дочитывается следующим заходом
+       (находка A10). fifo_bytes < 7 — читать нечего, ошибкой не считается. */
+    read_len = (fifo_bytes > (uint16_t)BSP_CAPTURE_MAX_LEN) ? (uint16_t)BSP_CAPTURE_MAX_LEN
+                                                            : fifo_bytes;
+    read_len = (uint16_t)(read_len - (read_len % BSP_CAPTURE_FRAME_BYTES));
+    if (read_len == 0u) {
+        return false;
+    }
+
+    g_dma_busy = true;
+    g_dma_stuck_ticks = 0u;
+
+    /* Docs/02 §4 п.6: CS = 0, командный байт 0xA4 прямым DR (bounded poll),
+       затем вычистить приёмник SR -> DR: ответный байт командного такта не
+       должен лечь в dest_buf[0] и сдвинуть пакет (находка A11) */
+    drv_bmi160_cs_write(true);
+    if (!capture_cmd_byte_isr(BMI160_CMD_READ_FIFO_DATA)) {
+        drv_bmi160_cs_write(false);
+        capture_flush_spi_rx();
+        g_dma_busy = false;
+        capture_fail(CAPTURE_ERR_SPI_CMD_TX);
+        return false;
+    }
+    capture_flush_spi_rx();
+
+    /* Снимем pending NVIC и старые флаги BOTH потоков непосредственно перед
+       стартом (M0 hardening): чужой TC прошлой транзакции не должен угнать
+       свежий приём в bsp_capture_dma_complete() раньше времени */
+    NVIC_ClearPendingIRQ(DMA2_Stream0_IRQn);
+    DMA2->LIFCR = CAPTURE_RX_DMA_FLAGS;
+    NVIC_ClearPendingIRQ(DMA2_Stream3_IRQn);
+    DMA2->LIFCR = CAPTURE_TX_DMA_FLAGS;
+
+    /* Буфер и принятая длина объявляются ДО запуска потоков (Docs/05 §2 п.1) */
+    g_capture_dest = dest_buf;
+    g_capture_accepted_len = read_len;
+
+    /* Docs/02 §4 п.4: сначала RX-запрос и приём, только потом передача —
+       тактовые импульсы не должны появиться раньше готовности RX DMA */
+    SPI1->CR2 |= SPI_CR2_RXDMAEN;
+    if (HAL_DMA_Start_IT(&g_hdma_spi1_rx, (uint32_t)&SPI1->DR, (uint32_t)dest_buf, read_len) != HAL_OK) {
+        SPI1->CR2 &= (uint32_t)~SPI_CR2_RXDMAEN;
+        drv_bmi160_cs_write(false);
+        g_capture_accepted_len = 0u;
+        g_capture_dest = NULL;
+        g_dma_busy = false;
+        capture_fail(CAPTURE_ERR_DMA_START);
+        return false;
+    }
+
+    SPI1->CR2 |= SPI_CR2_TXDMAEN;
+    if (HAL_DMA_Start_IT(&g_hdma_spi1_tx, (uint32_t)&g_tx_dummy[0], (uint32_t)&SPI1->DR, read_len) != HAL_OK) {
+        SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
+        (void)capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS);
+        drv_bmi160_cs_write(false);
+        g_capture_accepted_len = 0u;
+        g_capture_dest = NULL;
+        g_dma_busy = false;
+        capture_fail(CAPTURE_ERR_DMA_START);
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Запись вычитки из контекста прерываний производителя (Docs/05 §2.1,
+ * Docs/02 §4 «Кто инициирует вычитку» + «Правило слива», этап D1.2a).
+ *
+ * Вызывается из EXTI9_5_IRQHandler (свежий FWM), TIM2_IRQHandler (страховка
+ * 10 мс) и DMA2_Stream0_IRQHandler (после TC — drain-цепочка). ФRESH_EVENT =
+ * true на входе EXTI/TIM2 (счётчик цепочки обнуляется), false при продолжении
+ * цепочки после TC.
+ *
+ * Drain-цепочка ограничена BSP_CAPTURE_DRAIN_MAX_RESTARTS (4) транзакциями
+ * на одно входе прерывания: 4 x 252 Б покрывают весь FIFO 1024 Б, а зависшая
+ * MISO (fifo_bytes = 0x7FF навсегда) без лимита не завершила бы drain никогда
+ * (Docs/02 §4 «Правило слива»).
+ */
+void bsp_capture_service_from_isr(uint8_t *dest_buf, bool fresh_event)
+{
+    /* Docs/02 §4 «Сброс при сбое SPI/DMA»: до завершения отложенной
+       процедуры main (CMD = 0xB0 + 20 мс) конвейер заперт из ISR */
+    if (g_capture_reset_req) {
+        return;
+    }
+
+    if (fresh_event) {
+        g_drain_chain_count = 0u;
+    }
+
+    /* Одна транзакция за проход: после успешного старта g_dma_busy = true и
+       цикл выходит; продолжение drain делает TC-цепочка (fresh_event = false) */
+    while (!g_dma_busy && !g_capture_reset_req) {
+        if (g_drain_chain_count >= BSP_CAPTURE_DRAIN_MAX_RESTARTS) {
+            break; /* лимит цепочки: продолжение закроет страховка TIM2 (10 мс) */
+        }
+
+        if (!bsp_capture_start_dma_isr(dest_buf)) {
+            break; /* FIFO < 7 байт либо сбой: он засчитан кодом capture_fail() */
+        }
+
+        g_drain_chain_count++;
+    }
+}
+
+/**
+ * Общий закрытый хвост abort (Docs/02 §4 п.7, D1.2a): потоки остановлены и
+ * приведены в READY, DMA-запросы SPI1 погашены, CS = 1 (окно 0x24 закрыто),
+ * остаточные pending/флаги обеих цепочек сняты, транзакция объявлена
+ * отсутствующей, watchdog-счётчик и drain-цепочка обнулены. Код сбоя и
+ * g_capture_reset_req выставляет вызывающий (11 — watchdog, 3 — hardware
+ * error уже поставлен bsp_capture_error_raise).
+ */
+static void capture_abort_common(void)
+{
+    SPI1->CR2 &= (uint32_t)~(SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
+
+    /* bsp_capture_dma_complete() поднимает CS = 1 и гасит DMA-запросы —
+       транзакция BMI160 закрыта до того, как потоки будут перезапущены */
+    bsp_capture_dma_complete();
+
+    (void)capture_quiesce_stream(&g_hdma_spi1_rx, CAPTURE_RX_DMA_FLAGS);
+    (void)capture_quiesce_stream(&g_hdma_spi1_tx, CAPTURE_TX_DMA_FLAGS);
+
+    /* Остаточные pending/флаги обеих цепочек не должны выстрелить после abort */
+    NVIC_ClearPendingIRQ(DMA2_Stream0_IRQn);
+    NVIC_ClearPendingIRQ(DMA2_Stream3_IRQn);
+    DMA2->LIFCR = CAPTURE_RX_DMA_FLAGS;
+    DMA2->LIFCR = CAPTURE_TX_DMA_FLAGS;
+
+    g_capture_accepted_len = 0u;
+    g_capture_dest = NULL;
+    g_dma_busy = false;
+    g_dma_stuck_ticks = 0u;
+    g_drain_chain_count = 0u;
+}
+
+/**
+ * Тик TIM2-watchdog (Docs/02 §4 п.7, находка B3, D1.2a): вызвать из
+ * TIM2_IRQHandler при g_dma_busy. Считает тики; CAPTURE_DMA_TIMEOUT_TICKS (2
+ * тика ~ 20 мс против < 1 мс штатных 252 Б) — транзакция зависла, terminal
+ * прерывания не пришли -> bsp_capture_dma_timeout_abort(). Счётчик обнуляется
+ * при старте транзакции и при любом её завершении (TC / ошибка / abort).
+ */
+void bsp_capture_dma_timeout_watchdog_tick(void)
+{
+    if (!g_dma_busy) {
+        g_dma_stuck_ticks = 0u;
+        return;
+    }
+
+    if (g_dma_stuck_ticks < CAPTURE_DMA_TIMEOUT_TICKS) {
+        g_dma_stuck_ticks++;
+    }
+
+    if (g_dma_stuck_ticks >= CAPTURE_DMA_TIMEOUT_TICKS) {
+        bsp_capture_dma_timeout_abort();
+    }
+}
+
+/**
+ * TIM2-watchdog зависшей транзакции (Docs/02 §4 п.7, находка B3, D1.2a).
+ * Вызывается из TIM2_IRQHandler, когда g_dma_busy держится >= 2 тика (~20 мс;
+ * штатный приём 252 Б занимает < 1 мс). При MODF/обрыве MISO ни TC, ни TE не
+ * приходят, транзакция «висит» вечно, CS остаётся LOW (датчик считает окно
+ * 0x24 открытым), и gate отбивает все последующие запуски.
+ *
+ * Отказ завершается ЯВНО: abort обоих потоков, CS = 1, код 11, инкремент
+ * счётчика ошибок, g_capture_reset_req = true — CMD (0x7E) = 0xB0 и паузу
+ * 20 мс выполняет main вне ISR (Docs/02 §4 «Сброс при сбое SPI/DMA»).
+ */
+void bsp_capture_dma_timeout_abort(void)
+{
+    if (!g_dma_busy) {
+        return; /* транзакция уже штатно завершилась: watchdog не нужен */
+    }
+
+    capture_abort_common();
+
+    capture_fail(CAPTURE_ERR_DMA_TIMEOUT);
+    g_capture_reset_req = true; /* отложенный CMD = 0xB0 выполняет main() */
+}
+
+/**
+ * Запрос отложенного сброса после hardware error потока 0 (TEIF/FEIF/DMEIF,
+ * код 3 уже поставлен bsp_capture_error_raise из DMA2_Stream0_IRQHandler):
+ * потоки закрыты, конвейер заперт до CMD (0x7E) = 0xB0 в main (Docs/02 §4
+ * «Сброс при сбое SPI/DMA», D1.2a). Код 3 не перебивается кодом 11: причина
+ * сбоя — аппаратная ошибка DMA, watchdog здесь ни при чём.
+ */
+void bsp_capture_hw_error_reset(void)
+{
+    capture_abort_common();
+    g_capture_reset_req = true;
+}
+
+/**
+ * main() закончил отложенный сброс (CMD = 0xB0 + 20 мс): сбросить счётчик
+ * цепочки, чтобы первый же последующий FWM открыл полный drain-бюджет.
+ * Вызывается main() сразу после снятия g_capture_reset_req.
+ */
+void bsp_capture_reset_resume(void)
+{
+    g_drain_chain_count = 0u;
+    g_dma_stuck_ticks = 0u;
+}
+
 DMA_HandleTypeDef *bsp_capture_rx_dma_handle(void)
 {
     return &g_hdma_spi1_rx;
@@ -518,6 +891,12 @@ DMA_HandleTypeDef *bsp_capture_rx_dma_handle(void)
 DMA_HandleTypeDef *bsp_capture_tx_dma_handle(void)
 {
     return &g_hdma_spi1_tx;
+}
+
+uint8_t *bsp_capture_spi_buffer(void)
+{
+    /* g_spi_rx_buf: приёмный буфер производителя (D1 SRAM, Docs/01 §5.1) */
+    return g_spi_rx_buf;
 }
 
 uint32_t bsp_capture_skip_frame_count(void)

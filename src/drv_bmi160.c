@@ -76,6 +76,9 @@
 
 #define BMI160_SPI_TIMEOUT_MS 10u
 
+/* DRV_BMI160_SPI_SPIN_LIMIT (bounded poll для ISR-пути SPI1) определён в
+   include/drv_bmi160.h: он общий с bsp_capture.c (capture_cmd_byte_isr). */
+
 static SPI_HandleTypeDef g_hspi1;
 
 static void bmi160_cs_low(void)
@@ -95,6 +98,54 @@ static bool bmi160_xfer(uint8_t out, uint8_t *in)
     if (HAL_SPI_TransmitReceive(&g_hspi1, &out, &rx, 1u, BMI160_SPI_TIMEOUT_MS) != HAL_OK) {
         return false;
     }
+    if (in != NULL) {
+        *in = rx;
+    }
+    return true;
+}
+
+/**
+ * Direct-register SPI1: один байт full-duplex с ограниченным числом попыток
+ * (Docs/02 §4 «Ограничение контекста ISR», этап D1.2a).
+ *
+ * Разрешён ИЗ прерываний производителя (preempt 5..6): здесь нет ни
+ * HAL_GetTick(), ни HAL_Delay(), ни HAL_SPI_* — только опрос SPI1->SR
+ * (TXE/RXNE/BSY, RM0090 §29.3.3) с счётчиком DRV_BMI160_SPI_SPIN_LIMIT.
+ * При зависшей линии каждая фаза отрывается по лимиту и возвращает false
+ * (запрет бесконечного ожидания в ISR).
+ *
+ * Порядок RM0090 для master full-duplex: DR пишется при TXE=1; принятый байт
+ * забирается из DR при RXNE=1 (чтение DR снимает RXNE и OVR-условие приёма);
+ * финальное ожидание BSY=0 гарантирует, что байт реально ушёл на линию до
+ * подъёма CS.
+ */
+static bool bmi160_xfer_bounded(uint8_t out, uint8_t *in)
+{
+    uint32_t guard = 0u;
+    uint8_t rx = 0x00u;
+
+    while ((SPI1->SR & SPI_FLAG_TXE) == 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+    SPI1->DR = out;
+
+    guard = 0u;
+    while ((SPI1->SR & SPI_FLAG_RXNE) == 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+    rx = (uint8_t)(SPI1->DR & 0xFFu);
+
+    guard = 0u;
+    while ((SPI1->SR & SPI_FLAG_BSY) != 0u) {
+        if (++guard >= DRV_BMI160_SPI_SPIN_LIMIT) {
+            return false;
+        }
+    }
+
     if (in != NULL) {
         *in = rx;
     }
@@ -151,8 +202,10 @@ bool drv_bmi160_spi_init(void)
     gpio.Pull = GPIO_PULLDOWN;
     HAL_GPIO_Init(BMI160_SPI_GPIO_PORT, &gpio);
 
-    /* CS — обычный push-pull выход, покоится в HIGH (SPI включается по
-       первому нарастающему фронту CS на модуле GY-BMI160) */
+    /* CS — обычный push-pull выход, покоится в HIGH. SPI-режим модуля
+       включается ОДИНОЧНЫМ ЧТЕНИЕМ 0x7F (SPI_WAKEUP) в drv_bmi160_init_sensor(),
+       а не фронтом CS (Docs/01 §1, находка A28; Docs/02 §4 п.1..3); CS-фронты
+       нормативным требованием не являются (Docs/01 §1, D1.2) */
     gpio.Pin = BMI160_CS_PIN;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
@@ -265,6 +318,10 @@ bool drv_bmi160_configure_fifo(void)
     return true;
 }
 
+    /* HAL-версия (BOOT-контекст, Docs/02 §4 п.3): live SysTick позволяет
+   HAL-таймаут 10 мс. В ISR производителя вызывается запрещён (Docs/02 §4
+   «Ограничение контекста ISR») — для ISR см. drv_bmi160_get_fifo_length_isr()
+   ниже (D1.2a). */
 uint16_t drv_bmi160_get_fifo_length(void)
 {
     uint8_t len0 = 0u;
@@ -283,6 +340,44 @@ uint16_t drv_bmi160_get_fifo_length(void)
 
     /* fifo_byte_counter[10:0]: младшие 8 байт + 3 старших бита (Docs/02 §2) */
     return (uint16_t)len0 | (uint16_t)((uint16_t)(len1 & BMI160_FIFO_LENGTH_HI_MASK) << 8);
+}
+
+uint16_t drv_bmi160_get_fifo_length_isr(void)
+{
+    uint8_t len0 = 0u;
+    uint8_t len1 = 0u;
+
+    /* Docs/02 §4 п.3 (D1.2a): тот же один цикл CS = 0 с автоинкрементом
+       0x22 -> 0x23, но все три байта — bounded poll прямыми регистрами
+       (см. bmi160_xfer_bounded). Sentinel 0xFFFF при истечении лимита —
+       явный признак сбоя линии, а не «0 байт». */
+    bmi160_cs_low();
+    if (!bmi160_xfer_bounded(BMI160_ADDR_READ | BMI160_REG_FIFO_LENGTH_0, NULL) ||
+        !bmi160_xfer_bounded(0xFFu, &len0) ||
+        !bmi160_xfer_bounded(0xFFu, &len1)) {
+        bmi160_cs_high();
+        return BMI160_FIFO_LENGTH_SPI_ERROR;
+    }
+    bmi160_cs_high();
+
+    return (uint16_t)len0 | (uint16_t)((uint16_t)(len1 & BMI160_FIFO_LENGTH_HI_MASK) << 8);
+}
+
+bool drv_bmi160_flush_fifo_isr(void)
+{
+    /* Docs/02 §4 «Сброс при сбое SPI/DMA» (D1.2a): CMD (0x7E) = 0xB0 —
+       два bounded-байта (адрес записи без бита чтения + значение) одним
+       циклом CS = 0. Паузу 20 мс выполняет вызывающий (main) вне критической
+       секции: HAL_Delay в ISR запрещён, а здесь он вызывающему доступен. */
+    bmi160_cs_low();
+    if (!bmi160_xfer_bounded(BMI160_REG_CMD & 0x7Fu, NULL) ||
+        !bmi160_xfer_bounded(BMI160_CMD_FIFO_FLUSH, NULL)) {
+        bmi160_cs_high();
+        return false;
+    }
+    bmi160_cs_high();
+
+    return true;
 }
 
 SPI_HandleTypeDef *drv_bmi160_spi_handle(void)

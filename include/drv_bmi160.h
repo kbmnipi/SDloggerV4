@@ -43,6 +43,19 @@ extern "C" {
 #define BMI160_FIFO_LENGTH_SPI_ERROR 0xFFFFu
 
 /**
+ * Docs/02 §4 «Ограничение контекста ISR» (этап D1.2a): в ISR производителя
+ * preempt 5..6 SysTick не идёт (TICK_INT_PRIORITY = 0x0F), поэтому ISR-путь
+ * к SPI1 — прямыми регистрами с фиксированным числом итераций вместо
+ * HAL-таймаута. 50000 циклов опроса ≈ 2.4..6 мс на 84 МГц: в разы больше
+ * времени байта 5.25 МГц (~1.5 мкс), но конечно и не бесконечно.
+ * Из двух нормативов Docs («фиксированное число итераций» или «дедлайн по
+ * DWT-циклам») выбран счётчик: DWT требует CYCCNT и отдельного обоснования.
+ * Общий: drv_bmi160.c (bmi160_xfer_bounded) и bsp_capture.c
+ * (capture_cmd_byte_isr).
+ */
+#define DRV_BMI160_SPI_SPIN_LIMIT 50000u
+
+/**
  * Настроить SPI1 и пины датчика: Mode 3 (CPOL=1, CPHA=1), MSB first,
  * 5.25 МГц (APB2 84 МГц / 16), CS (PA4) — push-pull, активный LOW
  * (в покое удерживается HIGH).
@@ -98,8 +111,36 @@ bool drv_bmi160_configure_fifo(void);
  *   fifo_bytes = len0 | ((len1 & 0x07) << 8)
  * 0 — FIFO пуст (ничего не вычитывать); 1015..1024 — FIFO почти полный, риск
  * переполнения (SENSOR_OVR); BMI160_FIFO_LENGTH_SPI_ERROR (0xFFFF) — сбой SPI1.
+ *
+ * БОЛЬШЕ НЕ ISR-путь: реализовано через HAL_SPI_TransmitReceive с таймаутом,
+ * а HAL-таймаут в ISR производителя запрещён (Docs/02 §4 «Ограничение контекста
+ * ISR»: TICK_INT_PRIORITY = 0x0F, HAL_GetTick() внутри preempt 5..6 стоит).
+ * Разрешённые вызывающие — BOOT и другие контексты с живым SysTick
+ * ( boot-конфигурация, отладочные ручные вычитки). ISR-путь —
+ * drv_bmi160_get_fifo_length_isr() ниже (D1.2a).
  */
 uint16_t drv_bmi160_get_fifo_length(void);
+
+/**
+ * ISR-безопасная версия опроса FIFO_LENGTH (Docs/02 §4 п.3, этап D1.2a):
+ * тот же цикл CS = 0 -> 0x80|0x22 -> len0 -> len1, но каждая фаза — прямыми
+ * регистрами SPI1->DR/SR с фиксированным числом итераций (DRV_BMI160_SPI_SPIN_LIMIT),
+ * без HAL_SPI_*, без HAL_GetTick(), без HAL_Delay().
+ * Возврат: 0..1024 — байт в FIFO; 0xFFFF — лимит опроса истёк (линия SPI1
+ * зависла), молчаливого отказа нет.
+ */
+uint16_t drv_bmi160_get_fifo_length_isr(void);
+
+/**
+ * ISR-безопасная выдача CMD (0x7E) = 0xB0 — Flush FIFO (Docs/02 §4
+ * «Сброс при сбое SPI/DMA», этап D1.2a). Прямые регистры SPI1, bounded poll.
+ * main() вызывает её в отложенной восстановительной процедуре под короткой
+ * критической секцией (производитель в это время заперт g_capture_reset_req);
+ * пауза 20 мс делает сам вызывающий вне критической секции (HAL_Delay живёт
+ * только в контексте main).
+ * true — команда записана; false — лимит опроса SPI1 истёк.
+ */
+bool drv_bmi160_flush_fifo_isr(void);
 
 /**
  * Ручка SPI1 наружу: этапам вычитки FIFO (bsp_capture) нужна сама шина,

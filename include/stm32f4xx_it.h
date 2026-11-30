@@ -22,21 +22,17 @@ void SysTick_Handler(void);
  */
 void HardFault_Handler(void);
 
-/** Фронт INT1 датчика (PB5, порог FIFO FWM) — выставляется из EXTI9_5_IRQHandler. */
-extern volatile bool g_int1_triggered;
-
-/** Число fronts INT1 (FWM) за сессию — считается в EXTI9_5_IRQHandler,
- *  читается через bsp_capture_int1_count() (bsp_capture.h). */
+/**
+ * Число фронтов INT1 (FWM) за сессию — считается в EXTI9_5_IRQHandler,
+ * читается через bsp_capture_int1_count() (bsp_capture.h).
+ */
 extern volatile uint32_t g_int1_count;
 
-/** Приём FIFO по SPI1_RX DMA завершён — выставляется из DMA2_Stream0_IRQHandler. */
-extern volatile bool g_dma_done;
-
-/**
- * Страховой опрос датчика каждые 10 мс (TIM2 update, Docs/01 §3, Docs/02 §4) —
- * выставляется из TIM2_IRQHandler, сбрасывает его main.c.
- */
-extern volatile bool g_tim2_poll_flag;
+/* D1.2a (Docs/05 §2.1): extern-флаги g_int1_triggered / g_dma_done /
+   g_tim2_poll_flag УДАЛЕНЫ — производитель (EXTI9_5, TC-цепочка DMA2_Stream0,
+   TIM2) исполняет вычитку сам и не передаёт события главному циклу. Главному
+   циклу достаточно g_capture_reset_req (bsp_capture.h) и счётчиков ошибок
+   bsp_capture_error_count(). */
 
 /* Векторы прерываний прошивки. Часть из них рабочая (INT1 датчика, SPI1 RX/TX
    DMA, SPI1, TIM2 страховка опроса, SDIO и её DMA), часть — заглушки на

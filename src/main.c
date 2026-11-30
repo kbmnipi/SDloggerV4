@@ -46,13 +46,24 @@
  * вспышки неотличимы от кодов ошибки 3 и 4 (Docs/06 §1.1, находки A21, B11);
  * успех BOOT — только строка в UART1 (Docs/06 §4). После BOOT — переход в
  * IDLE (см. машину состояний ниже), а цикл захвата датчика работает во всех
- * состояниях (Docs/02 §4 п.1..4, Docs/05 §2 п.1):
- *   INT1 (или флаг TIM2 каждые 10 мс) -> bsp_capture_start_dma(spi_rx_buf):
- *   Quiesce -> FIFO_LENGTH -> N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX;
- *   разбор фреймов и складывание в кольцо — В прерывании завершения DMA
- *   (bsp_capture_parse_last_packet), главный цикл перезапускает вычитку и
- *   обслуживает consumer-запись на карту (D1.3, ниже).
- * Этот цикл так же удерживает весь путь захвата от линкерского --gc-sections.
+ * состояниях (Docs/02 §4 п.1..4, Docs/05 §2.1).
+ *
+ * D1.2a (Docs/05 §2.1, находка B1): производитель ПЕРЕЕХАЛ В ПРЕРЫВАНИЯ.
+ * Вычитку инициируют EXTI9_5 (PB5), TC-цепочка DMA2_Stream0 (drain, лимит 4
+ * перезапусков) и TIM2 (страховка 10 мс + watchdog транзакции ~20 мс) через
+ * bsp_capture_service_from_isr(); FIFO_LENGTH и командный байт 0xA4 — прямыми
+ * регистрами SPI1 с фиксированным числом итераций (drv_bmi160_get_fifo_length_isr /
+ * capture_cmd_byte_isr), ни HAL_GetTick(), ни HAL_Delay(), ни HAL_SPI_* в ISR.
+ * Прежние need_capture / g_int1_triggered / g_tim2_poll_flag /
+ * bsp_capture_start_dma(spi_rx_buf) из главного цикла УДАЛЕНЫ. spi_rx_buf
+ * (g_spi_rx_buf) принадлежит модулю захвата (Docs/01 §5.1).
+ * Единственное участие main в пути датчика — ОТЛОЖЕННЫЙ СБРОС (Docs/02 §4
+ * «Сброс при сбое SPI/DMA», находка A13): по g_capture_reset_req (ставит ISR:
+ * таймаут транзакции код 11 либо hardware error потока) main делает Quiesce,
+ * CMD (0x7E) = 0xB0 (Flush FIFO) bounded-регистрами под короткой критической
+ * секцией, HAL_Delay(20), bsp_capture_reset_resume() и строку
+ * [CAP] WARN в UART. Этот цикл так же удерживает весь путь захвата от
+ * линкерского --gc-sections.
  *
  * D1.3 потребитель (Docs/05 §2.2, находка B5) живёт в while(1) и собран в
  * функцию write_ring_block(): ring_block_ready() -> f_write ровно 4096 Б из
@@ -95,7 +106,8 @@
  *   STOPPED: файл уже закрыт, ничего не теряется — возврат в IDLE разрешён,
  *   а старт следующей сессии блокирует тот же gate.
  * Ещё НЕ делаются (следующие шаги): флаги SENSOR_OVR/VDD_LOW и реальная
- * temp_i8 (Docs/04 §3.1, §3) — D1.2/M2.
+ * temp_i8 (Docs/04 §3.1, §3) — D1.2b; маска заголовков 0xFC в парсере
+ * (Docs/02 §4, находка A12) — D1.2b.
  *
  * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
  *   BOOT      — самодиагностика (PB2 100 мс горит / 200 мс пауза на каждом
@@ -342,10 +354,11 @@ static uint8_t log_file_header[VLOG_FILE_HEADER_SIZE] __attribute__((section(".d
    при доменных и недостроенных секторах), поэтому Docs/01 §5 требует их в
    D1 SRAM ЯВНО. FIL переименован из test_file в session_file на этапе D1.6:
    настольного TEST.BIN больше нет, и этот FIL держит только файл сессии
-    LOG_%04u.BIN. .d1ram вместо прежнего простого static в .bss: физически они
-    и так стояли в D1 (nm по firmware.elf этой сборки: fs @0x2001102C,
-    session_file @0x20010DFC, ring_buf @0x20000DFC, spi_rx_buf @0x2001125C,
-    log_file_header @0x2001135C — Docs/reference/mem_report.txt), но теперь их
+     LOG_%04u.BIN. .d1ram вместо прежнего простого static в .bss: физически они
+     и так стояли в D1 (nm по firmware.elf этой сборки: fs @0x2001102C,
+     session_file @0x20010DFC, ring_buf @0x20000DFC; spi_rx_buf с D1.2a
+     перенесён в модуль захвата как g_spi_rx_buf, log_file_header @0x2001135C —
+     Docs/reference/mem_report.txt), но теперь их
     размещение покрывается ASSERT линковщика (ld:207-208 ловят выход за D1 на
     сборке, а не _RES_PARERR в рантайме) и обнулением стартовым циклом
     _sbss.._ebss (_ebss = _ed1ram, тот же растянутый диапазон). */
@@ -432,12 +445,13 @@ static bool g_card_present;     /* устойчивое (дебаунсиров�
 static bool g_card_raw;         /* последний прочитанный уровень PA8 */
 static uint32_t g_card_change_ms; /* момент, когда сырой уровень в последний раз изменился */
 
-/* Приёмный буфер DMA-вычитки FIFO_DATA. Участвует в DMA2 Stream0 -> только
-   D1 SRAM, выравнивание 4 (Docs/01 §5) */
-static uint8_t spi_rx_buf[BSP_CAPTURE_BUF_SIZE] __attribute__((section(".d1ram"), aligned(4)));
+/* Приёмный буфер DMA-вычитки FIFO_DATA перенесён в модуль захвата
+   (g_spi_rx_buf, src/bsp_capture.c): с D1.2a производитель живёт в
+   прерываниях и не принимает буфер от main (Docs/01 §5.1, Docs/05 §2.1). */
 
 /* TIM2 — страховочный опрос датчика каждые 10 мс (Docs/01 §3, Docs/02 §4):
-   потерянный фронт INT1 не должен останавливать захват. */
+   потерянный фронт INT1 не должен останавливать захват; с D1.2a тот же TIM2
+   держит watchdog зависшей транзакции (src/stm32f4xx_it.c). */
 #define TIM2_PSC_VALUE 83u   /* Docs/01 §3: APB1 timer clock 84 MHz / (83+1) = 1 MHz */
 #define TIM2_ARR_VALUE 9999u /* 10000 ticks = 10 мс (Docs/01 §3 'прерывание/флаг каждые 10 мс', Docs/02 §4 страховка) */
 #define TIM2_PREEMPT_PRIORITY 6u /* тот же уровень, что EXTI INT1: страховка не затыкает датчик */
@@ -1357,12 +1371,17 @@ static void card_removed_halt(void)
 
 /**
  * TIM2 — страховочный опрос датчика: update-флаг каждые 10 мс (Docs/01 §3,
- * Docs/02 §4 "Страховка по таймеру"). Если фронт FWM на PB5 потерян, главный
- * цикл всё равно раз в 10 мс попробует вычитку (g_tim2_poll_flag).
+ * Docs/02 §4 "Страховка по таймеру"). С D1.2a (Docs/05 §2.1) обработчик
+ * TIM2 (src/stm32f4xx_it.c) исполняет ДВЕ роли сам, без флагов для main:
+ *   1) watchdog зависшей DMA-транзакции (Docs/02 §4 п.7, находка B3) ->
+ *      bsp_capture_dma_timeout_abort() -> g_capture_reset_req ->
+ *      handle_capture_reset() ниже;
+ *   2) страховочный запуск вычитки (bsp_capture_service_from_isr) при
+ *      потерянном фронте INT1.
  *
  * Регистры CMSIS заданы напрямую, а не через HAL_TIM: модуль HAL TIM в
  * lib/stm32f4xx_hal_conf.h сознательно ВЫКЛЮЧЕН (HAL_TIM_MODULE_ENABLED
- * закомментирован) и включать его ради одного флага нельзя — это htim2 с
+ * закомментирован) и включать его ради одного тика нельзя — это htim2 с
  * конечным автоматом и лишние КБ кода в прошивке настольного этапа.
  */
 static void tim2_10ms_init(void)
@@ -1381,6 +1400,95 @@ static void tim2_10ms_init(void)
     HAL_NVIC_ClearPendingIRQ(TIM2_IRQn);
     HAL_NVIC_SetPriority(TIM2_IRQn, TIM2_PREEMPT_PRIORITY, 0u);
     HAL_NVIC_EnableIRQ(TIM2_IRQn);
+}
+
+/* Норматив паузы после Flush FIFO при сбросе (Docs/02 §4 «Сброс при сбое
+   SPI/DMA»): 20 мс. HAL_Delay доступен только здесь, в main — в ISR
+   производителя он запрещён (Docs/02 §4 «Ограничение контекста ISR»). */
+#define CAPTURE_RESET_FLUSH_DELAY_MS 20u
+
+/* Ограничение ожидания «транзакция дорешивается на прерываниях» в
+   handle_capture_reset(): 50 мс = 5 тиков TIM2. Заведомо меньше порога
+   зависания карты (4.0 с), меньше наихудшего IWDG (5.12 с) и меньше
+   ёмкости FIFO (91.4 мс, Docs/05 §2.1) — ждём ровно столько, сколько
+   может честно продолжаться начатая SPI-транзакция. */
+#define CAPTURE_RESET_DRAIN_WAIT_MS 50u
+
+/**
+ * Отложенный сброс конвейера датчика (Docs/02 §4 «Сброс при сбое SPI/DMA»,
+ * находка A13, этап D1.2a). Выполняет ИСКЛЮЧИТЕЛЬНО главный цикл: ISR может
+ * только выставить g_capture_reset_req и остановить конвейер (HAL_Delay(20)
+ * в ISR не работает, Docs/02 §4 «Ограничение контекста ISR»), а команда
+ * CMD (0x7E) = 0xB0 (Flush FIFO) и пауза 20 мс живут здесь.
+ *
+ * Порядок (Docs/02 §4 «Сброс при сбое» + п.1..2):
+ *   1) дождаться конца транзакции, которую watchdog не сумел убить напрямую
+ *      (g_dma_busy снимает TC/ошибка потока; ожидание короткое, с feed IWDG);
+ *   2) критическая секция: bsp_capture_dma_timeout_abort() идемпотентно
+ *      делает Quiesce потоков и гасит DMA-запросы SPI1 (п.1; no-op, если
+ *      транзакции уже нет), затем bounded-запись CMD = 0xB0 прямыми
+ *      регистрами (drv_bmi160_flush_fifo_isr — без HAL_SPI_*, без
+ *      tick-зависимости) и снятие g_capture_reset_req + сброс drain-цепочки
+ *      (bsp_capture_reset_resume). Сбой 0xB0 (SPI мертва) — флаг остаётся
+ *      поднятым, конвейер заперт, цикл попробует снова после паузы: молча
+ *      не сдаёмся (запрет тихих отказов).
+ *   3) HAL_Delay(20) — нормативные 20 мс после Flush — при восстановленных
+ *      прерываниях с кормёжкой IWDG: в это время производитель или уже
+ *      разрешён (флаг снят, следующая вычитка начнётся по FWM/TIM2), или
+ *      всё ещё заперт (флаг поднят). В обоих случаях SPI1 во время паузы
+ *      не используется main.
+ * Печать [CAP] WARN — по Docs/06 §4 (диагностика в UART), счётчик ошибок
+ * в ней — bsp_capture_error_count() (Docs/02 §4: «счётчик при этом растёт»).
+ */
+static void handle_capture_reset(void)
+{
+    uint32_t wait_start;
+
+    if (!g_capture_reset_req) {
+        return;
+    }
+
+    /* Шаг 1. Транзакция, снятая watchdog-ом, уже закрыта самим abort.
+       Здесь ждём только rare-случай: TC/ошибка потока пришла между тиком
+       TIM2 и входом в main. HAL_GetTick() в main — легально (SysTick жив). */
+    if (g_dma_busy) {
+        wait_start = HAL_GetTick();
+        while (g_dma_busy) {
+            if ((HAL_GetTick() - wait_start) >= CAPTURE_RESET_DRAIN_WAIT_MS) {
+                break; /* дальше Quiesce abort'ит поток принудительно */
+            }
+            if (bsp_iwdg_ready()) {
+                bsp_iwdg_feed();
+            }
+        }
+    }
+
+    /* Шаг 2. Команда сброса — в короткой критической секции: между Quiesce
+       и снятием флага ни EXTI9_5, ни TIM2 не должны успеть поднять вычитку
+       (их gate — g_capture_reset_req; секция держит это атомарным). */
+    __disable_irq();
+    bsp_capture_dma_timeout_abort(); /* идемпотентно: no-op, если транзакции нет */
+    if (drv_bmi160_flush_fifo_isr()) {
+        g_capture_reset_req = false;
+        bsp_capture_reset_resume(); /* полный бюджет drain (4) для следующего FWM */
+    }
+    __enable_irq();
+
+    /* Шаг 3. Нормативные 20 мс после Flush (Docs/02 §4 «Сброс при сбое
+       SPI/DMA») — вне критической секции, с кормёжкой IWDG ( Docs/05 §2.3).
+       Производитель в это время заперт: g_dma_busy == false и свежий FWM
+       откроет вычитку только после паузы (если флаг снят) либо останется
+       запертым (если 0xB0 не прошла). */
+    if (bsp_iwdg_ready()) {
+        bsp_iwdg_feed();
+    }
+    HAL_Delay(CAPTURE_RESET_FLUSH_DELAY_MS);
+    if (bsp_iwdg_ready()) {
+        bsp_iwdg_feed();
+    }
+
+    bsp_uart_printf("[CAP] WARN: SPI/DMA reset (CMD=0xB0), err=%lu\r\n",
+                    (unsigned long)bsp_capture_error_count());
 }
 
 int main(void)
@@ -1568,36 +1676,42 @@ int main(void)
     led_apply_state(g_state, HAL_GetTick());
     bsp_uart_printf("[BOOT] IDLE: press PC13 to record\r\n");
 
-    /* --- рабочий цикл: производитель в прерываниях + потребитель (D1.3) +
-       машина состояний IDLE/RECORDING/STOPPED (Docs/05 §1, Docs/06 §1, §1.2) ---
-       Захват (Docs/02 §4 п.1..4, Docs/05 §2 п.1): INT1 (или флаг TIM2 каждые
-       10 мс) -> bsp_capture_start_dma(): Quiesce -> FIFO_LENGTH ->
-       N = min(fifo_bytes, 252) кратно 7 -> DMA RX/TX. Разбор фреймов и
-       складывание в кольцо — В прерывании завершения приёма. Здесь только
-       запуск следующей вычитки. Динамика FIFO читается заново каждый заход.
+    /* --- рабочий цикл: производитель в прерываниях (D1.2a) + потребитель
+       (D1.3) + машина состояний IDLE/RECORDING/STOPPED (Docs/05 §1,
+       Docs/06 §1, §1.2) ---
+       Захват (Docs/02 §4 п.1..4, Docs/05 §2.1, D1.2a): EXTI9_5 (PB5),
+       TC-цепочка DMA2_Stream0 (drain, лимит 4) и TIM2 (страховка 10 мс +
+       watchdog транзакции) вызывают bsp_capture_service_from_isr():
+       Quiesce -> FIFO_LENGTH bounded poll -> 0xA4 прямым DR -> N = min(
+       fifo_bytes, 252) кратно 7 -> DMA RX/TX. Разбор фреймов и складывание
+       в кольцо — В прерывании завершения приёма. Главный цикл НЕ читает
+       FIFO_LENGTH, НЕ делает Quiesce и НЕ запускает потоки (находка B1).
+       Динамика FIFO читается заново каждый заход — внутри ISR.
        Вычитка сознательно НЕ остановлена в IDLE/STOPPED: FIFO датчика (1024 Б)
        обязан вычитаться и в покое, иначе датчик переполняет его сам; данные,
        накопленные в кольце вне RECORDING, не пишутся на карту, а выбрасываются
        ring_init() при старте сессии ( Docs/06 §1.2, Docs/05 §1).
+       Единственное участие main в пути датчика — отложенный сброс
+       handle_capture_reset() по g_capture_reset_req (Docs/02 §4
+       «Сброс при сбое SPI/DMA», находка A13), ниже.
        Потребитель (Docs/05 §2.2, находка B5) — в ветке RECORDING ниже: ОДИН
        блок за итерацию (write_ring_block()). Захват и запись не блокируют друг
        друга: вычитка не ждёт карту (SPI1-DMA в прерываниях), карта не ждёт
        датчика (кольцо 16 слотов = 15 целых блоков = 6.375 с запаса,
        Docs/05 §2.1), поэтому f_write спокойно берёт свой бюджет карты (до
        450 мс на блок, Docs/03 §2.4), а датчик продолжает наполнять кольцо.
-        Кнопка PC13 опрашивается каждый проход: button_pressed() отдаёт одно
-        событие на физическое нажатие, антидребезг 30 мс (src/bsp_button.c).
-        Card Detect PA8 опрашивается этим же проходом: card_detect_update(),
-        антидребезг 20 мс, подтверждённое извлечение карты в RECORDING ->
-        seal + f_sync + f_close -> код 2, в IDLE — старт сессии запрещён
-        (Docs/05 §1, Docs/06 §3 код 2, этап D1.6).
+       Кнопка PC13 опрашивается каждый проход: button_pressed() отдаёт одно
+       событие на физическое нажатие, антидребезг 30 мс (src/bsp_button.c).
+       Card Detect PA8 опрашивается этим же проходом: card_detect_update(),
+       антидребезг 20 мс, подтверждённое извлечение карты в RECORDING ->
+       seal + f_sync + f_close -> код 2, в IDLE — старт сессии запрещён
+       (Docs/05 §1, Docs/06 §3 код 2, этап D1.6).
 
        Этот цикл так же удерживает весь путь захвата от линкерского
        --gc-sections. */
     while (1) {
         uint32_t now = HAL_GetTick();
         bool pressed = button_pressed();
-        bool need_capture;
 
         /* Живой Card Detect PA8 (Docs/05 §1, Docs/06 §3 код 2, этап D1.6):
            пин читается каждым проходом цикла антидребезгом 20 мс, событие
@@ -1612,74 +1726,40 @@ int main(void)
             bsp_uart_printf("[RUN] INFO: card inserted (PA8=1)\r\n");
         }
 
-        /* Проверка и сброс флагов — ОДНА атомарная операция (аудит M1, K3).
-           INT1 датчика — УРОВЕНЬ (Active HIGH), а EXTI настроен на нарастающий
-           фронт: если EXTI9_5_IRQHandler успеет взвести g_int1_triggered между
-           чтением и обнулением, флаг будет потерян, а новых фронтов не будет
-           никогда (линия уже HIGH) — захват вставал навечно при полном FIFO.
-           Критическая секция = 4 инструкции, захвату это не мешает. Страховой
-           флаг TIM2 (10 мс, Docs/01 §3) снимается в той же секции. */
-        __disable_irq();
-        need_capture = g_int1_triggered || g_tim2_poll_flag;
-        g_int1_triggered = false;
-        g_tim2_poll_flag = false;
-        __enable_irq();
+        /* D1.2a: обслуживание отложенного сброса конвейера датчика
+           (Docs/02 §4 «Сброс при сбое SPI/DMA») — раньше потребителя и
+           раньше машины состояний: сброс короткий (20 мс) и возвращает
+           производителю работоспособный путь. */
+        handle_capture_reset();
 
-        if (need_capture) {
-            /* Длину выбирает сам модуль захвата (Docs/02 §4 п.2..4). Молчаливый
-               false — это "вычитка ещё в полёте" (g_dma_busy) либо "FIFO меньше
-               одного фрейма" (Docs/02 §4 п.3): буфер в обоих случаях не заполнялся,
-               разбирать его по прежней длине нельзя (аудит M1, V1). */
-            (void)bsp_capture_start_dma(spi_rx_buf);
-
-            /* [RUN] ERR — только на ИЗМЕНЕНИЕ счётчика (стоп флуда): рост
-               счётчика на каждой итерации печатался бы каждый цикл.
-               Код bsp_capture_last_error() говорит, ГДЕ именно сорвалось;
-               INT1s: 0 = датчик не поднимает FWM (винят конфиг FIFO/INT),
-               >0 = прерывания есть, ломается путь запуска DMA/SPI;
-               FIFO: последний прочитанный FIFO_LENGTH (65535 = само чтение
-               0x22..0x23 сорвалось, 0 = FIFO пуст). */
-            uint32_t current_err = bsp_capture_error_count();
-            if (current_err != last_capture_err) {
-                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u, INT1s = %u, FIFO = %u\r\n",
-                                (unsigned int)current_err,
-                                (unsigned int)bsp_capture_last_error(),
-                                (unsigned int)bsp_capture_int1_count(),
-                                (unsigned int)bsp_capture_last_fifo_len());
-                last_capture_err = current_err;
-            }
-        }
-
-        /* Разбор принятого пакета уже выполнен в DMA2_Stream0_IRQHandler через
-           bsp_capture_parse_last_packet() (Docs/05 §2 п.1) — до того, как сюда
-           добрался бы перезапуск DMA в тот же spi_rx_buf (аудит M1, BUG-2).
-           Прежний служебный рисунок «PB2 переключается на каждый принятый
-           пакет» УБРАН (Docs/06 §1.1): он ломал сердцебиение IDLE, постоянный
-           свет STOPPED и вспышку на подтверждённый блок в RECORDING. Флаг
-           остался признаком завершённой транзакции — проверка сбоя ниже. */
-        if (g_dma_done) {
-            g_dma_done = false;
-
-            /* Сбой мог родиться в прерывании TC (разбор пакета, код 4/9) уже
-               после проверки в блоке запуска — проверяем и здесь, по той же
-               схеме «только на изменение», с теми же диагностическими полями */
-            uint32_t current_err = bsp_capture_error_count();
-            if (current_err != last_capture_err) {
-                bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u, INT1s = %u, FIFO = %u\r\n",
-                                (unsigned int)current_err,
-                                (unsigned int)bsp_capture_last_error(),
-                                (unsigned int)bsp_capture_int1_count(),
-                                (unsigned int)bsp_capture_last_fifo_len());
-                last_capture_err = current_err;
-            }
+        /* D1.2a: мониторинг сбоев захвата — каждый проход цикла, БЕЗ gate
+           по флагам (флагов больше нет: производитель сам и стартует, и
+           косячит). Печать — только на ИЗМЕНЕНИЕ счётчика (стоп флуда) с
+           кодом bsp_capture_last_error() (расшифровка кодов — bsp_capture.h):
+           INT1s: 0 = датчик не поднимает FWM (винят конфиг FIFO/INT),
+           >0 = прерывания есть, ломается путь запуска DMA/SPI;
+           FIFO: последний прочитанный FIFO_LENGTH (65535 = само чтение
+           0x22..0x23 сорвалось, 0 = FIFO пуст). Сбой мог родиться и в TC
+           (разбор пакета, код 4/9), и в watchdog TIM2 (код 11) — всё видно
+           по счётчику здесь. */
+        uint32_t current_err = bsp_capture_error_count();
+        if (current_err != last_capture_err) {
+            bsp_uart_printf("[RUN] ERR: capture errors = %u, code = %u, INT1s = %u, FIFO = %u\r\n",
+                            (unsigned int)current_err,
+                            (unsigned int)bsp_capture_last_error(),
+                            (unsigned int)bsp_capture_int1_count(),
+                            (unsigned int)bsp_capture_last_fifo_len());
+            last_capture_err = current_err;
         }
 
         /* Сбой вычитки (аудит M1, BUG-5): предупреждение печатается выше —
-           в блоках запуска и завершения, строго на изменение счётчика.
-           Код 1 внутри рабочего цикла НЕ ставим: он останавливал запись из-за
-           одной потерянной транзакции, тогда как FIFO датчика на месте и
-           следующая вычитка возможна. Фатальным сбой захвата остаётся только
-           на этапе BOOT. */
+           один мониторинговый блок на каждый проход цикла, строго на
+           изменение счётчика. Код 1 внутри рабочего цикла НЕ ставим: он
+           останавливал запись из-за одной потерянной транзакции, тогда как
+           FIFO датчика на месте и следующая вычитка возможна; для сбоя
+           транзакции существует отложенный сброс handle_capture_reset()
+           (Docs/02 §4 «Сброс при сбое SPI/DMA», D1.2a). Фатальным сбой
+           захвата остаётся только на этапе BOOT. */
 
         switch (g_state) {
         case STATE_IDLE:
