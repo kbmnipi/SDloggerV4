@@ -1,10 +1,12 @@
 SDloggerV4 — отчёт по памяти (артефакт доказательства, находка A36 / открытый вопрос D3)
-Замер: 2026-11-30, код M2 + D1.4 + D1.6 + D1.8 + D1.2a + D1.2b + M2.1 (include/config.h:
-DEBUG_UART + профиль BMI160 вынесен из src/drv_bmi160.c; сводка [STOP] с ИЛИ-маской
-флагов блоков g_session_flags). Прежняя линия (M2 + D1.2b: .text 28868, Flash 33348 /
-34516 debug) перекрыта этим отчётом по flash и .rodata; ОЗУ (D1/CCM) не изменилось.
-Пик MSP после D1.2 выполнен полностью (Docs/01 §5.1, Docs/05 §3 обязывали):
-924 Б release / 824 Б debug против прежних 832 / 696 — M2.1 его не меняет (см. ниже).
+Замер: 2026-11-30, код M2 + D1.4 + D1.6 + D1.8 + D1.2a + D1.2b + M2.1 + M2.2
+(мониторинг питания: ADC1 VREFINT polling + PVD 2.9 В / PVD_IRQn, код 3 в BOOT,
+бит VDD_LOW 0x08; HAL_ADC_MODULE_ENABLED включён в lib/stm32f4xx_hal_conf.h).
+Прежняя линия (M2.1: flash 33552 release / 34700 debug, ОЗУ 78768) перекрыта этим
+отчётом по flash, .text, .rodata и .bss; .d1ram (71256) и CCM (1024) НЕ изменились.
+Пик MSP: пересчёт после M2 выполнен (требование Docs/01 §5.1 и Docs/05 §3) —
+924 Б release / 824 Б debug БЕЗ ИЗМЕНЕНИЙ: новые цепочки (BOOT-АЦП, 1 Гц-опрос,
+PVD-ISR) короче уже учтённых худших цепочек (см. разделы A5/A6/B3 и C/D).
 
 Как получено (обе сборки обязаны пройти ASSERT скрипта линковщика):
   pio run -e release
@@ -13,54 +15,89 @@ DEBUG_UART + профиль BMI160 вынесен из src/drv_bmi160.c; сво�
   arm-none-eabi-size -A .pio/build/debug/firmware.elf
   (toolchain: %USERPROFILE%\.platformio\packages\toolchain-gccarmnoneeabi\bin)
 
-Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 3416 Б (только .data + .bss) и для
+Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 3520 Б (только .data + .bss) и для
 приёмки не годится — регулярка SIZEDATAREGEXP не видит секции .d1ram/.ccmram
 (scripts/link_layout.py:52-55). Достоверны только этот отчёт и ASSERT'ы
 scripts/STM32F405RGT6_CCM.ld:207-209.
 
 ================================================================================
-release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30 (M2.1)
+release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30 (M2.2)
 ================================================================================
 .pio\build\release\firmware.elf  :
 section               size        addr
 .isr_vector            392   134217728
-.text                29004   134218120
-.rodata               3464   134247124
-.ARM.extab               0   134250588
-.ARM                     8   134250588
-.preinit_array           0   134250596
-.init_array              8   134250596
-.fini_array              4   134250604
+.text                31472   134218120
+.rodata               3872   134249592
+.ARM.extab               0   134253464
+.ARM                     8   134253464
+.preinit_array           0   134253472
+.init_array              8   134253472
+.fini_array              4   134253480
 .data                 1084   536870912
-.bss                  2332   536871996
-.d1ram               71256   536874328
-._user_heap_stack     4096   536945584
+.bss                  2436   536871996
+.d1ram               71256   536874432
+._user_heap_stack     4096   536945688
 .ccmram               1024   268435456
 .ARM.attributes         42           0
 .comment               126           0
 .debug_frame            96           0
-Total               112936
+Total               115916
 
-Flash (загружаемая образ-часть, по отчёту PlatformIO): 33552 Б (3.2 % из 1 МиБ)
+Flash (загружаемая образ-часть, по отчёту PlatformIO): 36428 Б (3.5 % из 1 МиБ)
 
 D1 SRAM (0x20000000, 131072 Б):
   .data               1084
-  .bss                2332
+  .bss                2436
   .d1ram             71256
   ._user_heap_stack   4096   (MSP-резерв: _Min_Stack_Size 4096)
   ----------------  -------
-  итого              78768   = 60.1 % D1, свободно 52304 Б
+  итого              78872   = 60.2 % D1, свободно 52200 Б
 
 CCM (0x10000000, 65536 Б):
   .ccmram             1024   — таблица CRC32 crc_table[256] (src/crc32.c:20), этап D1.5
                            свободно 64512 Б
 
 ================================================================================
-debug (-Og -g3) — 2026-11-30 (M2.1)
+debug (-Og -g3) — 2026-11-30 (M2.2)
 ================================================================================
-.text 30152, .rodata 3464; по ОЗУ идентично release: .data 1084, .bss 2332,
+.text 32732, .rodata 3872; по ОЗУ идентично release: .data 1084, .bss 2436,
 .d1ram 71256, ._user_heap_stack 4096, .ccmram 1024.
-Flash (PlatformIO): 34700 Б (3.3 %). Отдельно .debug_* = 1 176 463 Б — в flash не пишутся.
+Flash (PlatformIO): 37688 Б (3.6 %). Отдельно .debug_* = 1 262 124 Б — в flash не пишутся.
+
+================================================================================
+Прирост M2.2 против линии M2.1
+================================================================================
+  .text   29004 → 31472  (+2468): HAL ADC (stm32f4xx_hal_adc.c под HAL_ADC_MODULE_ENABLED:
+                             HAL_ADC_Init/ConfigChannel/Start/PollForConversion/Stop/GetValue
+                             — линкуется только использованное) + HAL_PWR_ConfigPVD/
+                             HAL_PWR_EnablePVD/HAL_PWR_PVDCallback + src/bsp_power.c
+                             (bsp_power_init с прогревом, adc_vrefint_raw,
+                             bsp_power_read_vdd_mv с делением, pvd-геттеры) +
+                             main.c (vdd_monitor_update, BOOT-ветка п.3, флаг VDD_LOW в
+                             write_ring_header, PVD_IRQHandler в stm32f4xx_it.c).
+  .rodata   3464 → 3872    (+408): строки формата [BOOT] VDD (OK/ERR), [RUN] WARN (две
+                             ветки), [RUN] ERR VREFINT read failed, строки bsp_power.
+  .bss      2332 → 2436    (+104): g_hadc1 (ADC_HandleTypeDef, nm 0x48 = 72 Б, .bss —
+                             НЕ DMA-контекст: DR читается регистром, Docs/01 §5),
+                             g_power_error_count 4, g_power_ready 1, g_pvd_count 4,
+                             g_pvd_latched 1 (volatile), g_vdd_low_active 1,
+                             static-тайминги vdd_monitor_update last_poll_ms /
+                             last_warn_ms / last_mv / last_adc_err (16), + зазоры
+                             выравнивания 5.
+  .data     1084 → 1084     (0)
+  .d1ram   71256 → 71256    (0): новых DMA-буферов НЕТ — АЦП читается опросом, ADC1 на
+                             DMA2 не выводился (Docs/03 §1), ASSERT линковщика не затронут.
+  .ccmram   1024 → 1024     (0)
+  ._user_heap_stack 4096 → 4096 (0)
+  Flash   33552 → 36428  (+2876), debug 34700 → 37688 (+2988).
+  D1-итог  78768 → 78872   (+104) = 60.2 % D1, свободно 52200 Б.
+  Полоса RAM PlatformIO 3416 → 3520 (+104) — тем же числом, что .bss.
+  DEBUG_UART = 0 (include/config.h): release 29836 Б / debug 30792 Б (было 27456 / 28360),
+  полоса RAM 3312 Б против 3520 Б (−208 Б UART-контекста) — прирост M2.2 одинаков при
+  обоих значениях флага; обе сборки при DEBUG_UART = 0 и = 1 проходят.
+  -Wall -Wextra (переменная PLATFORMIO_BUILD_FLAGS, чистая пересборка обеих сборок):
+  предупреждений в src/ и include/ НЕТ; единственные -Wextra-предупреждения — прежние
+  unused parameter в вендорском stm32f4xx_hal_flash_ex.c:948/1027/1063, вне кода проекта.
 
 ================================================================================
 Прирост M2.1 против линии M2 + D1.2b
@@ -121,18 +158,24 @@ Flash (PlatformIO): 34700 Б (3.3 %). Отдельно .debug_* = 1 176 463 Б �
                              _ed1ram @0x200123B0 — обе границы кратны 4).
 
 ================================================================================
-Разбивка .d1ram = 71256 Б (nm -S по .pio/build/release/firmware.elf, D1.2b)
+Разбивка .d1ram = 71256 Б (nm -S по .pio/build/release/firmware.elf, M2.2)
 ================================================================================
-  bsp_capture.o  0x20000D58     252   g_tx_dummy[252]
-  bsp_capture.o  0x20000E54     256   g_spi_rx_buf[256]
-  log_ring.o     0x20000F54   65536   ring_buf[16][4096]
-  main.o         0x20010F54     556   session_file (FIL, без cltbl)
-  main.o         0x20011180     560   fs (FATFS)
-  main.o         0x200113B0    4096   log_file_header[4096]
+  bsp_capture.o  0x20000DC0     252   g_tx_dummy[252]
+  bsp_capture.o  0x20000EBC     256   g_spi_rx_buf[256]
+  log_ring.o     0x20000FBC   65536   ring_buf[16][4096]
+  main.o         0x20010FBC     556   session_file (FIL, без cltbl)
+  main.o         0x200111E8     560   fs (FATFS)
+  main.o         0x20011418    4096   log_file_header[4096]
   Проверка: 252 + 256 + 65536 + 556 + 560 + 4096 = 71256.
-  _sd1ram = 0x20000D58, _ed1ram = 0x200123B0 (nm), следом ._user_heap_stack
-  (MSP на старте); вне .d1ram в ОЗУ добавлены только не-DMA объекты:
-  g_last_temp_i8 (.data), slot_flags/slot_grid/g_capture_lost_samples (.bss).
+  _sd1ram = 0x20000DC0, _ed1ram = 0x20012418 (nm), следом ._user_heap_stack
+  (MSP на старте). M2.2 НЕ добавил в .d1ram ничего: единственный новый объект
+  АЦП — ADC_HandleTypeDef g_hadc1 (nm 0x2000055C, 72 Б, .bss): у опросного ADC1
+  нет DMA-буфера, DR читается регистром (Docs/01 §5, Docs/03 §1), поэтому
+  требование «DMA-буферы только в D1» к нему неприменимо (он и так в D1).
+  Вне .d1ram в ОЗУ добавлены только не-DMA объекты:
+  g_last_temp_i8 (.data), slot_flags/slot_grid/g_capture_lost_samples (.bss),
+  g_hadc1/g_power_error_count/g_power_ready/g_pvd_count/g_pvd_latched (.bss),
+  g_vdd_low_active и static-тайминги vdd_monitor_update (.bss).
   Стек растётся ВНИЗ и при переполнении резерва 4096 Б попадёт прежде всего в
   ring_buf, log_file_header, FATFS.win, FIL.buf, g_spi_rx_buf, g_tx_dummy, то есть
   в DMA-буферы (Docs/01 §5.1) — порча данных, а не падение. ASSERT линковщика (ld:207)
@@ -174,6 +217,22 @@ debug (-Og): кадры производителя толще из-за отсу
     report_sample_loss 0 | pending_flags 0 | clear_pending_flags 0
     SDIO: HAL_SD_IRQHandler 16 | SD_DMAError 8 | SD_DMATxAbort 8 | HAL_SD_Abort_IT 8
 
+  Кадры мониторинга питания M2.2 (release | debug):
+    bsp_power_init 120 | 112        (BOOT-контекст: локалы ADC_InitTypeDef 48 +
+                                      ADC_ChannelConfTypeDef 16 + PWR_PVDTypeDef 8 +
+                                      raw/тайминги; единственный толстый новый кадр)
+    adc_vrefint_raw 16 | 16         (общая обёртка Start/Poll/GetValue/Stop)
+    bsp_power_read_vdd_mv 16 | 16   (пересчёт 3300 x VREFINT_CAL / raw)
+    vdd_monitor_update — (инлайн в main) | 32
+    HAL_ADC_Init 24 | 8 | HAL_ADC_MspInit 0 | 0 | ADC_Init 0 | 0 (static в HAL)
+    HAL_ADC_ConfigChannel 24 | 16 | HAL_ADC_Start 16 | 8 | HAL_ADC_PollForConversion
+    16 | 16 | HAL_ADC_Stop 0 | 0 | HAL_ADC_GetValue 0 | 0
+    HAL_PWR_ConfigPVD 4 | 0 | HAL_PWR_EnablePVD 0 | 0
+    PVD_IRQHandler 0 | 8 → HAL_PWR_PVD_IRQHandler 8 | 8 → HAL_PWR_PVDCallback 0 | 0
+      (колбэк определён в src/bsp_power.c и перекрывает .weak-версию HAL)
+  main 160 (release) и 40 (debug) — НЕ выросли: vdd_monitor_update в release
+  инлайнится, а его static-тайминги ушли в .bss, а не в кадр.
+
 ================================================================================
 Пиковый стек MSP: расчёт цепочки вызовов + вложенность ISR (D1.2b)
 ================================================================================
@@ -193,8 +252,16 @@ A) Поток main / FatFs / SDIO (release; не изменился против
         → SDIO_SendCommand 8                                                  = 404
    A4 — handle_capture_reset + stamp_block_header из рабочего цикла: main 160
         (локалы инлайн, отдельных кадров .su нет)                             = 160
-   Худшая цепочка потока: 416 Б. Плюс старт (Reset_Handler → __libc_init_array
-   → main, .su не покрывает) консервативно 32 Б.  Итого поток: 448 Б.
+   A5 — BOOT, п.3 самодиагностики (M2.2): main 160 → bsp_power_init 120
+        → adc_vrefint_raw 16 → HAL_ADC_PollForConversion 16 → HAL_GetTick 0   = 312
+        (ветки того же вызова: → HAL_ADC_Init 24 → HAL_ADC_MspInit 0 = 304;
+         → HAL_ADC_ConfigChannel 24 = 304; → HAL_ADC_Start 16 = 312)
+   A6 — RECORDING, 1 Гц-опрос VREFINT (M2.2): main 160 (vdd_monitor_update
+        инлайн) → bsp_power_read_vdd_mv 16 → adc_vrefint_raw 16
+        → HAL_ADC_PollForConversion 16 → HAL_GetTick 0                        = 208
+   Худшая цепочка потока: 416 Б (A1/A2; A5 312 и A6 208 короче). Плюс старт
+   (Reset_Handler → __libc_init_array → main, .su не покрывает) консервативно
+   32 Б.  Итого поток: 448 Б.
 
 B) Вложенность прерываний поверх потока (preempt: DMA2_Stream0/3/6 = 5;
    EXTI9_5 / SPI1 / SDIO / TIM2 = 6; SysTick = 15). Максимальная глубина
@@ -225,7 +292,19 @@ B) Вложенность прерываний поверх потока (preemp
       (прежняя база D1.2a 228 + новые ring-кадры 24 = 252; принято 300 Б как
       пессимистичная надбавка на D1.2b-разбор и ring-публикацию — все кадры
       складываются, взаимное переиспользование кадров не доказывается)
-      Худший одиночный уровень-5 без level-6 сверху: 300 Б (база).
+       Худший одиночный уровень-5 без level-6 сверху: 300 Б (база).
+
+   B3 — новый обработчик M2.2 (preempt 6, тот же уровень, что EXTI9_5/TIM2/
+       SPI1/SDIO — вложенности ТРЕТИМ уровнем не создаёт):
+       PVD_IRQHandler 0 → HAL_PWR_PVD_IRQHandler 8 → HAL_PWR_PVDCallback 0     = 8
+       (debug: 8 + 8 + 0 = 16). Плюс аппаратный фрейм 32 → 40 Б (debug 48 Б).
+       Худший level-6 кадр остаёт 112 Б (B1). Возможная связка «level-5 поверх
+       PVD» (DMA2_Stream0 имеет preempt 5, т.е. может preempt'нуть PVD с preempt 6):
+       32 (вход в PVD) + 8 + 32 (вход в level-5) + 300 = 372 Б < 476 Б
+       (debug: 32 + 16 + 32 + 188 = 268 < 376), т.е. и эта комбинация не худшая.
+       Колбэк ISR-safe: только g_pvd_count++ и g_pvd_latched = true, ни HAL_GetTick,
+       ни HAL_Delay, ни UART (Docs/02 §4, Docs/06 §2.1).
+
 
    Аппаратный exception frame на каждое вхождение: R0..R3, R12, LR, PC, xPSR
    = 8 слов = 32 Б. Расширенный FP-фрейм не формируется: 0 FP-инструкций
@@ -240,11 +319,16 @@ C) Пик MSP (release):
    + вложенные ISR    476 Б  (producer level-6 112 + TC-цепочка level-5 300
                               + 2 аппаратных фрейма 64)
      -------------------------
-     пик              924 Б  <  _Min_Stack_Size 4096 Б   (запас 3172 Б, 22.6 % резерва)
-   худший пессимистичный вариант (HardFault + гипотетический FP-фрейм 2×68):
-   924 + 32 + 136 = 1092 Б — 26.7 % резерва. Прежняя оценка D1.2a (832 Б) перекрыта:
-   D1.2b добавил внутрь цепочек ring-аккаунтинг (parse_fifo 24 → 32, ring_push_sample
-   20, publish_slot) и bounded-чтение температуры (16, level-6).
+      пик              924 Б  <  _Min_Stack_Size 4096 Б   (запас 3172 Б, 22.6 % резерва)
+    худший пессимистичный вариант (HardFault + гипотетический FP-фрейм 2×68):
+    924 + 32 + 136 = 1092 Б — 26.7 % резерва. Прежняя оценка D1.2a (832 Б) перекрыта:
+    D1.2b добавил внутрь цепочек ring-аккаунтинг (parse_fifo 24 → 32, ring_push_sample
+    20, publish_slot) и bounded-чтение температуры (16, level-6).
+    ПЕРЕСЧЁТ M2.2: новые цепочки A5 (BOOT-АЦП 312) и A6 (1 Гц-опрос 208) короче
+    худшей цепочки потока 416, новый PVD-ISR (B3, 40) короче худшего level-6 (112),
+    связка «level-5 поверх PVD» (372) короче producer-producer (476). Пик release
+    НЕ изменился — 924 Б.
+
 
 D) Пик MSP (debug, -Og): цепочка потока 416 + старт 32 = 448 (не изменилась).
    Producer-цепочки в debug толще (кадры не инлайнятся):
@@ -265,7 +349,14 @@ D) Пик MSP (debug, -Og): цепочка потока 416 + старт 32 = 44
         watchdog_tick 8 → timeout_abort 8 → abort_common 8 → quiesce 4 → complete 8 = 44)
      худшая вложенная комбинация producer-producer (пессимистично):
        124 (level-6) + 188 (level-5) + 64 (2 аппаратных кадра)                  = 376
-   Пик debug: 448 + 376 = 824 Б < 4096 Б (20.1 % резерва).
+    Пик debug: 448 + 376 = 824 Б < 4096 Б (20.1 % резерва).
+    ПЕРЕСЧЁТ M2.2 (debug): новые цепочки потока — main 40 → vdd_monitor_update 32
+    → bsp_power_read_vdd_mv 16 → adc_vrefint_raw 16 → HAL_ADC_PollForConversion 16
+    → HAL_GetTick 0 = 120 и main 40 → bsp_power_init 112 → adc_vrefint_raw 16
+    → HAL_ADC_PollForConversion 16 = 184 — обе короче 416; PVD-ISR 8 + 8 + 0 = 16
+    (+32 аппаратный = 48) короче худшего level-6 124; связка «level-5 поверх PVD»
+    32 + 16 + 32 + 188 = 268 короче 376. Пик debug НЕ изменился — 824 Б.
+
 
    Примечание метода: оценки level-5 намеренно пессимистичны и ОДИНАКОВЫ по духу
    для release и debug — складываются все кадры обеих цепочек без вычета общих
@@ -274,22 +365,26 @@ D) Пик MSP (debug, -Og): цепочка потока 416 + старт 32 = 44
    оценённой (release 152 вместо 300, debug 160 вместо 188); вывод «пик < 4096 Б»
    от этого не зависит — запас больше 3 КиБ в обеих сборках.
 
-Вывод этапа D1.2b: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
-сборок: 924 Б (release) и 824 Б (debug) против резерва 4096 Б (запас 3172 / 3272 Б). Сумма .su по-прежнему
+Вывод M2.2: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
+сборок и после добавления мониторинга питания: 924 Б (release) и 824 Б (debug)
+против резерва 4096 Б (запас 3172 / 3272 Б). Сумма .su по-прежнему
 НЕ является пиком: она складывает mutually exclusive ветки; пик считается по худшей
 цепочке + вложенность ISR (уровни 5 и 6 дают ровно два обработчика; третий обработчик
-возможен только через HardFault/NMI — учтено пессимистичной надбавкой).
+возможен только через HardFault/NMI — учтено пессимистичной надбавкой). Пересчёт,
+предписанный Docs/01 §5.1 и Docs/05 §3 после M2 (VREFINT/PVD), ВЫПОЛНЕН: кадры A5/A6
+(АЦП-путь потока) и B3 (PVD-ISR) замерены по .su и остались под прежними худшими
+цепочками, поэтому число пика не изменилось.
 
 Оговорки, обязательные к пересмотру на следующих этапах:
   * расчёт держится на инлайнинге -O2 (open_next_log_file / stop_recording /
     recover_session / card_removed_halt / handle_capture_reset / start_dma_isr /
-    ring_publish_slot / capture_sensor_ovr_event / service_temperature_isr внутри
-    вызывающих; sync_window / put_fat / dir_read / dir_sdi / move_window внутри
-    FatFs; sd_write_once внутри disk_write); M2 (VREFINT/PVD + VDD_LOW) добавит
-    кадры ADC/PVD-пути — пересчёт этим же методом;
+    ring_publish_slot / capture_sensor_ovr_event / service_temperature_isr /
+    vdd_monitor_update внутри вызывающих; sync_window / put_fat / dir_read /
+    dir_sdi / move_window внутри FatFs; sd_write_once внутри disk_write;
+    ADC_Init/ADC_ANALOGWATCHDOG_* внутри HAL_ADC_Init);
   * libc-функции (.su не покрывают) в образе представлены только __libc_init_array
     и _sbrk (syscalls.c): цепочки printf/vsnprintf в образе нет — форматтер UART
     собственный (uart_fmt/uart_fmt_putu, src/bsp_uart.c:113);
-  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000d58..0x200123b0):
+  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000dc0..0x20012418):
     в ring_buf, log_file_header, FATFS.win, FIL.buf, g_spi_rx_buf, g_tx_dummy —
     проявится порчей данных, а не падением (Docs/01 §5.1).

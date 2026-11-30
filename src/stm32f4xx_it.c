@@ -175,7 +175,8 @@ void DMA2_Stream0_IRQHandler(void)
    TIM2_IRQn — производитель D1.2a (INT1 датчика, TC-цепочка drain, страховка
    10 мс + watchdog транзакции; bsp_capture.c), DMA2_Stream3_IRQn (SPI1_TX,
    bsp_capture.c), SPI1_IRQn (ошибки шины датчика, bsp_capture.c),
-   SDIO_IRQn и DMA2_Stream6_IRQn (запись на карту, bsp_sdio.c).
+   SDIO_IRQn и DMA2_Stream6_IRQn (запись на карту, bsp_sdio.c),
+   PVD_IRQn (контроль питания 2.9 В, bsp_power.c — этап M2.2).
    Заглушками остались DMA1_Stream2_IRQn и DMA1_Stream3_IRQn: альтернативная
    по RM0090 пара SPI1_RX/SPI1_TX, которую прошивка не использует и NVIC которых
    не включён. Вектор обязан существовать: случайный флаговый сброс не должен
@@ -278,6 +279,29 @@ void TIM2_IRQHandler(void)
 void SPI1_IRQHandler(void)
 {
     HAL_SPI_IRQHandler(drv_bmi160_spi_handle());
+}
+
+/**
+ * PVD_IRQn (вектор 1, stm32f405xx.h) — компаратор контроля питания PVD,
+ * порог 2.9 В (PWR_PVDLEVEL_6), настроенный в src/bsp_power.c (Docs/06 §2.1,
+ * этап M2.2). PVD действительно маршрутизируется через EXTI линию 16, но
+ * линия 16 имеет ОТДЕЛЬНЫЙ вектор: в EXTI15_10_IRQHandler её событие не
+ * приходит, а HAL NVIC для PVD не включает сам (Docs/06 §2.1).
+ *
+ * Работает HAL-диспетчер HAL_PWR_PVD_IRQHandler() (stm32f4xx_hal_pwr.c:509 —
+ * в HAL F4 1.28.3 имя именно такое, «HAL_PWR_IRQHandler» у F4 нет): он
+ * проверяет флаг EXTI16, вызывает HAL_PWR_PVDCallback() и сам снимает
+ * EXTI->PR бит 16 ручной записью. Колбэк живёт в src/bsp_power.c и делает
+ * только g_pvd_count++ и g_pvd_latched = true.
+ *
+ * Здесь ЗАПРЕЩЕНЫ HAL_Delay(), HAL_GetTick() и bsp_uart_printf():
+ * TICK_INT_PRIORITY = 0x0F не даёт SysTick preempt'нуть этот ISR, поэтому
+ * любой tick-таймаут встал бы насмерть (Docs/03 §1, Docs/02 §4). Печать
+ * [RUN] WARN: VDD = ... mV делает главный цикл.
+ */
+void PVD_IRQHandler(void)
+{
+    HAL_PWR_PVD_IRQHandler();
 }
 
 void DMA1_Stream2_IRQHandler(void)

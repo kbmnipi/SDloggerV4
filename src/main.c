@@ -38,6 +38,11 @@
  *   19) fs.csize >= 8              — обязательная пост-монтировочная проверка
  *                                    кластера (>= 4096 Б, Docs/03 §2.1,
  *                                    Docs/06 §2 п.2) -> код 2 при провале
+ *   20) bsp_power_init()           — ADC1 VREFINT (канал 17, polling, без DMA)
+ *   21) bsp_power_read_vdd_mv()    — замер VDD по VREFINT + живой PVD (2.9 В,
+ *                                    PWR_CSR_PVDO) -> код 3 при VDD < 3.00 В,
+ *                                    отказе замера или активном PVD
+ *                                    (Docs/06 §2 п.3, §2.1, этап M2.2)
  *
  * BOOT (Docs/06 §1 «идёт самодиагностика», §1.1, этап D1.6): единственный
  * легальный рисунок BOOT — PB2 100 мс горит / 200 мс пауза (boot_led_pulse())
@@ -106,8 +111,12 @@
  *   продолжить запись после возврата карты без перезапуска.
  *   STOPPED: файл уже закрыт, ничего не теряется — возврат в IDLE разрешён,
  *   а старт следующей сессии блокирует тот же gate.
- * Ещё НЕ делаются (следующие шаги): флаг VDD_LOW (Docs/04 §3.1 бит 3 —
- * VREFINT/PVD, этап M2) и tools/vlog2csv.py (Docs/04 §4, этап M2).
+ * Ещё НЕ делаются (следующие шаги): tools/vlog2csv.py (Docs/04 §4, этап M2).
+ * Закрыто на M2.2 (2026-11-30): мониторинг питания — ADC1 VREFINT (1 Гц,
+ * polling, без DMA) + аппаратный PVD 2.9 В (PVD_IRQn), код 3 в BOOT, бит
+ * VDD_LOW (0x08) в заголовках блоков RECORDING (Docs/06 §2 п.3/§2.1,
+ * Docs/04 §3.1 бит 3) — см. bsp_power_init()/bsp_power_read_vdd_mv() ниже и
+ * g_vdd_low_active в write_ring_block().
  * Закрыто на D1.2b (2026-11-30): маска заголовков 0xFC в парсере
  * (Docs/02 §4, находка A12); связка SENSOR_OVR -> слот кольца -> flags
  * заголовка блока и учёт потерянных сэмплов в sample_index (Docs/04 §3/§3.1);
@@ -117,7 +126,9 @@
  * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
  *   BOOT      — самодиагностика (PB2 100 мс горит / 200 мс пауза на каждом
  *               шаге, boot_led_pulse()); PA8, SDIO, f_mount и fs.csize >= 8
- *               проверены; успех — только UART. В конце BOOT:
+ *               проверены; затем питание: VREFINT >= 3.00 В и живой PVD
+ *               (Docs/06 §2 п.3/§2.1) — иначе код 3. Успех — только UART.
+ *               В конце BOOT:
  *               build_file_header() + button_init() -> IDLE.
  *   IDLE      — PB2 вспышка 50 мс раз в 2.5 с; на SD не пишем; захват датчика
  *               продолжается (FIFO вычитается, чтобы датчик не переполнялся),
@@ -145,6 +156,13 @@
  *                             либо fs.csize < 8; в середине RECORDING — карта
  *                             вынута (PA8 == LOW, антидребезг 20 мс) после
  *                             seal + f_sync + f_close
+ *   код 3 (3 вспышки/3 с) -> низкое питание на BOOT (этап M2.2, Docs/06 §2
+ *                             п.3, §2.1, §3): VREFINT-замер VDD < 3.00 В,
+ *                             отказ замера/инициализации АЦП либо живой
+ *                             PWR_CSR_PVDO (PVD 2.9 В). Во время RECORDING
+ *                             просадка показывается не кодом, а битом VDD_LOW
+ *                             в заголовках блоков и строкой [RUN] WARN
+ *                             (Docs/04 §3.1 бит 3)
  *   код 4 (4 вспышки/3 с) -> сбой записи во время работы: f_write, f_sync или
  *                             f_close вернули ошибку (Docs/06 §3, код 4)
  *   штатные рисунки BOOT/IDLE/RECORDING/STOPPED — см. машину состояний выше;
@@ -168,6 +186,7 @@
 #include "bsp_button.h"
 #include "bsp_capture.h"
 #include "bsp_iwdg.h"
+#include "bsp_power.h"
 #include "bsp_sdio.h"
 #include "bsp_uart.h"
 #include "crc32.h"
@@ -232,6 +251,25 @@ typedef enum {
    disk_write (lib/FatFs/ff.c:3672-3677) и каждая часть получает собственный
    бюджет CMD13 (Docs/03 §2.4). Провал — код 2 (Docs/06 §3). */
 #define FS_MIN_CLUSTER_SECTORS 8u
+
+/* --- мониторинг питания (этап M2.2, Docs/06 §2 п.3, §2.1, §3 код 3) ---
+   BOOT: VREFINT-замер обязан показать >= 3.00 В и компаратор PVD (2.9 В) не
+   должен быть активен; иначе код 3. Порог 3000 мВ — предупредительный
+   (VREFINT), 2900 мВ — аварийный (PVD, PWR_PVDLEVEL_6): оба зафиксированы в
+   include/bsp_power.h (BSP_POWER_VDD_OK_MV / BSP_POWER_PVD_TRIP_MV).
+   RECORDING: опрос VREFINT не чаще 1 раза в секунду (Docs/06 §2.1 — «не чаще
+   1 раза в секунду», polling без DMA, Docs/03 §1). Один замер стоит ~5 мкс
+   АЦП + конечный таймаут 10 мс (bsp_power.c), в бюджет блока (Docs/03 §2.4)
+   не вмешивается. */
+#define VDD_POLL_PERIOD_MS 1000u
+
+/* Антифлуд строки [RUN] WARN: VDD = ... mV (Docs/06 §3, строка кода 3):
+   печатается на вход в просадку и далее не чаще одного раза в
+   VDD_WARN_PERIOD_MS, пока просадка держится. В RECORDING выбрана семантика:
+   просадка в середине сессии не останавливает
+   запись — признак остаётся битом VDD_LOW в заголовке (Docs/04 §3.1) и
+   строкой в UART */
+#define VDD_WARN_PERIOD_MS 5000u
 
 /* Именование файла сессии (Docs/04 §1.1, решение владельца): каждая сессия =
    НОВЫЙ файл LOG_%04u.BIN (8.3, _USE_LFN = 0 в ffconf.h). Первое свободное
@@ -340,10 +378,10 @@ typedef enum {
                                            flag уже лежит в слоте (Docs/04 §3.1, D1.2b) */
 #define VLOG_FLAG_PARTIAL 0x04u         /* бит 2: неполный последний блок (§3.1, seal) */
 #define VLOG_FLAG_VDD_LOW 0x08u         /* бит 3: питание просело (VREFINT < 3.00 В либо
-                                           PVD 2.9 В), Docs/04 §3.1 / Docs/06 §2.1. В M2.1
-                                           задан только как ИМЯ сводки [STOP]: монитор
-                                           VREFINT/PVD появляется на этапе M2.2 и выставит
-                                           бит через flags слота кольца */
+                                            PVD 2.9 В), Docs/04 §3.1 / Docs/06 §2.1. Выставляет
+                                            главный цикл на этапе M2.2: g_vdd_low_active
+                                            (1 Гц-опрос VREFINT + латч/живой PVD) дописывает
+                                            бит в flags штампуемого блока */
 #define VLOG_TEMP_I8_OFF 0x0Bu          /* i8: температура датчика в °C, точность ±1 °C */
 #define VLOG_BLOCK_CRC_OFF 0x0Cu        /* u32: CRC32 от байт 0x10..0xFFF (§3.2) */
 #define VLOG_PAYLOAD_SIZE (RING_BLOCK_SIZE - RING_HEADER_SIZE) /* 4080 Б */
@@ -361,8 +399,13 @@ typedef enum {
                         маркер 0x80 0x00, сбой FIFO_LENGTH) помечает ТЕКУЩИЙ
                         набираемый слот (ring_report_sample_loss);
      бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
-     бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1) — ЖДЁТ этап
-                        M2.2 (в M2.1 заготовлено только имя в сводке [STOP]).
+     бит 3 VDD_LOW   — монитор питания (Docs/06 §2.1, этап M2.2): главный цикл
+                         раз в VDD_POLL_PERIOD_MS замеряет VREFINT и смотрит
+                         PVD (липкий латч PVD_IRQn + живой PWR_CSR_PVDO);
+                         g_vdd_low_active дописывает бит в flags текущего
+                         штампуемого блока (write_ring_block ->
+                         stamp_block_header). Латч PVD гасится только стартом
+                         сессии, поэтому флаг относится к сессии (Docs/04 §3.1).
      Каждый из выставленных битов обязан попасть в заголовок, а не молчать
      (rules/03-discipline «No silent failures»).
      Все выставленные биты сессии дополнительно собираются ИЛИ-маской
@@ -429,6 +472,15 @@ static uint32_t g_l1_recoveries;
    т.е. флаг виден в сводке [STOP] ровно тогда, когда он реально был поставлен
    в заголовок блока. Не DMA-контекст: обычная .bss (Docs/01 §5). */
 static uint8_t g_session_flags;
+
+/* Признак «питание просело» ТЕКУЩЕГО момента (этап M2.2, Docs/06 §2.1,
+   Docs/04 §3.1 бит 3): true, если последний 1-секундный замер VREFINT дал
+   < 3.00 В, либо компаратор PVD жив (PWR_CSR_PVDO), либо в этой сессии уже
+   был фронт PVD (липкий латч bsp_power.c). Пишется только главным циклом,
+   читается write_ring_block() и печатается в сводке [STOP] через
+   g_session_flags. Сбрасывается в start_recording() (флаг относится к сессии).
+   Не DMA-контекст: обычная .bss (Docs/01 §5). */
+static bool g_vdd_low_active;
 
 /* Время обслуживания блоков (Docs/03 §2.4): пик и сумма в мс. Это же закрывает
    открытый пункт приёмки M1 — «замерного лога пауз CMD13 в репозитории нет»
@@ -502,6 +554,10 @@ extern uint32_t _eccmram;
  *       f_mount с ошибкой либо fs.csize < 8 (Docs/06 §2 п.2, §3); в середине
  *       RECORDING — карта вынута (PA8 == LOW, антидребезг 20 мс) после
  *       ring_seal_partial() + f_sync + f_close (Docs/05 §1, этап D1.6)
+ *   3 — низкое питание на BOOT (Docs/06 §2 п.3, §2.1, этап M2.2): VREFINT
+ *       показал VDD < 3.00 В, замер/инициализация АЦП сорвались либо жив
+ *       PWR_CSR_PVDO (аппаратный PVD 2.9 В). В RECORDING просадка — бит
+ *       VDD_LOW в заголовках блоков + [RUN] WARN, не мигание (Docs/04 §3.1)
  *   4 — сбой записи во время работы: f_write / f_sync / f_close (Docs/06 §3)
  */
 static void fault_blink_code(uint32_t flash_count)
@@ -714,8 +770,8 @@ static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint16_t samp
        дополнительно попадает в ИЛИ-маску сессии и будет напечатан в [STOP].
        Маска пополняется именно здесь, а не в вызывающем: единственный путь
        флагов в файл — этот штамп, значит маска не может разминуться с тем,
-       что реально записано в заголовок (в т.ч. бит 3 VDD_LOW, когда его
-       начнёт выставлять монитор питания на M2.2) */
+       что реально записано в заголовок (в т.ч. бит 3 VDD_LOW, который с M2.2
+       выставляет vdd_monitor_update() через g_vdd_low_active) */
     g_session_flags |= flags;
 
     /* CRC считается ПОСЛЕ заполнения заголовка и только по нагрузке
@@ -981,6 +1037,88 @@ typedef enum {
 } write_result_t;
 
 /**
+ * Обновить признак просадки питания в рабочем цикле (этап M2.2,
+ * Docs/06 §2.1, Docs/04 §3.1 бит 3).
+ *
+ * Три источника, два порога (Docs/06 §2.1):
+ *   1) VREFINT (предупредительный, 3.00 В): не чаще одного замера в
+ *      VDD_POLL_PERIOD_MS (1 с). Ниже порога — g_vdd_low_active = true,
+ *      выше — снимается (флаг описывает момент формирования блока,
+ *      Docs/04 §3.1: «любой блок, сформированный при VDD < 3.00 В»).
+ *   2) живой выход компаратора PWR_CSR_PVDO (аварийный, 2.9 В): опрашивается
+ *      каждым проходом цикла — это один регистр, он дешевле антидребезга
+ *      карты и не имеет права удлинять бюджет блока (Docs/03 §2.4).
+ *   3) липкий латч PVD_IRQn (любой пересечённый фронт 2.9 В в этой сессии):
+ *      раз поднят — держит флаг до конца сессии (старта батареи ER14505M под
+ *      импульсом карты может не остаться в одном 1-секундном окне).
+ * Отказ замера (таймаут АЦП) состояние флага НЕ меняет, но печатается и
+ * увеличивает bsp_power_error_count() — молчаливого отказа нет.
+ *
+ * Печать [RUN] WARN: VDD = ... mV — на вход в просадку и далее не чаще раза в
+ * VDD_WARN_PERIOD_MS. Код 3 вспышками здесь НЕ включается: Docs/06 §3 даёт код 3
+ * для замера при старте, а просадка в середине сессии оплачивается флагом
+ * заголовка, чтобы не останавливать запись (Docs/05 §1).
+ */
+static void vdd_monitor_update(uint32_t now)
+{
+    static uint32_t last_poll_ms;
+    static uint32_t last_warn_ms;
+    static uint32_t last_mv;
+    static uint32_t last_adc_err;
+    bool was_low = g_vdd_low_active;
+    bool measured;
+
+    measured = false;
+
+    if ((now - last_poll_ms) >= VDD_POLL_PERIOD_MS) {
+        last_poll_ms = now;
+        measured = bsp_power_read_vdd_mv(&last_mv);
+
+        if (measured) {
+            g_vdd_low_active = last_mv < BSP_POWER_VDD_OK_MV;
+        } else {
+            /* Отказ замера: прежнее значение не имеет права печататься как
+               текущее — гасим снимок, чтобы [RUN] WARN шёл веткой "n/a" */
+            last_mv = 0u;
+        }
+    }
+
+    if (bsp_power_pvd_latched() || bsp_power_pvd_active()) {
+        g_vdd_low_active = true;
+    }
+
+    if (g_vdd_low_active &&
+        (!was_low || (now - last_warn_ms) >= VDD_WARN_PERIOD_MS)) {
+        last_warn_ms = now;
+        if (last_mv != 0u) {
+            bsp_uart_printf("[RUN] WARN: VDD = %u mV (< %u mV), PVD trips = %u, PVD active = %u\r\n",
+                            (unsigned int)last_mv, (unsigned int)BSP_POWER_VDD_OK_MV,
+                            (unsigned int)bsp_power_pvd_count(),
+                            (unsigned int)(bsp_power_pvd_active() ? 1u : 0u));
+        } else {
+            /* Замера ещё нет либо последний не удался: признак выставлен по PVD,
+               печатается то, что реально наблюдалось (Docs/06 §3.1: обязан
+               печататься наблюдаемый признак) */
+            bsp_uart_printf("[RUN] WARN: VDD = n/a (adc errors = %u), PVD trips = %u, PVD active = %u\r\n",
+                            (unsigned int)bsp_power_error_count(),
+                            (unsigned int)bsp_power_pvd_count(),
+                            (unsigned int)(bsp_power_pvd_active() ? 1u : 0u));
+        }
+    }
+
+    if (!measured && (now - last_poll_ms) == 0u) {
+        /* Замер предпринимался в этом проходе и не удался: молчать нельзя,
+           печатается на смену счётчика ошибок АЦП (антифлуд как у [RUN] ERR
+           захвата) */
+        if (bsp_power_error_count() != last_adc_err) {
+            last_adc_err = bsp_power_error_count();
+            bsp_uart_printf("[RUN] ERR: VREFINT read failed, adc errors = %u\r\n",
+                            (unsigned int)last_adc_err);
+        }
+    }
+}
+
+/**
  * Записать ОДИН блок из слота tail на карту (Docs/05 §2.2, находка B5).
  * Вызывается из рабочего цикла RECORDING и из stop_recording() — один и тот же
  * путь для целого и для PARTIAL-блока.
@@ -1018,6 +1156,16 @@ static write_result_t write_ring_block(void)
     if (sealed != 0u) {
         sample_count = sealed;
         flags |= VLOG_FLAG_PARTIAL;
+    }
+
+    /* Docs/04 §3.1 бит 3 (этап M2.2): блок, штамбуемый при активном признаке
+       просадки (VREFINT < 3.00 В, живой PWR_CSR_PVDO либо фронт PVD в этой
+       сессии — vdd_monitor_update()), получает VDD_LOW. Флаг обязан попасть в
+       заголовок, а не остаться в UART (запрет молчаливых признаков); он же
+       попадает в g_session_flags и в сводку [STOP] под именем VDD
+       (Docs/06 §4, этап M2.1) */
+    if (g_vdd_low_active) {
+        flags |= VLOG_FLAG_VDD_LOW;
     }
 
     stamp_block_header(block_ptr, g_blocks_written, sample_count, flags);
@@ -1215,6 +1363,11 @@ static bool start_recording(void)
     /* ИЛИ-маска флагов сессии начинается пустой (Docs/06 §4, M2.1): сводка
        [STOP] обязана относится только к этой сессии, а не к предыдущей */
     g_session_flags = 0u;
+    /* Монитор питания начинает сессию чисто (Docs/04 §3.1, Docs/06 §2.1):
+       липкий латч PVD относится к сессии, а не ко времени жизни прошивки —
+       иначе просадка, бывшая в прошлой сессии, метила бы блоки новой */
+    g_vdd_low_active = false;
+    bsp_power_pvd_clear_latch();
     g_service_max_ms = 0u;
     g_service_total_ms = 0u;
     g_service_warn_shown = false;
@@ -1549,6 +1702,9 @@ int main(void)
     uint8_t chip_id;
     FRESULT fr;
     card_event_t card_evt;
+    uint32_t vdd_mv;
+    bool vdd_ok;
+    bool pvd_live;
 
     /* Сообщённые главному циклу сбои вычитки (аудит M1, BUG-5): печатаем ТОЛЬКО
        при ИЗМЕНЕНИИ счётчика (стоп флуда [RUN]) и с конкретным кодом сбоя
@@ -1692,6 +1848,48 @@ int main(void)
                     (unsigned int)fs.csize,
                     (unsigned long)((uint32_t)fs.csize * 512u));
     boot_led_pulse(); /* шаг 7: том смонтирован, кластер годен */
+
+    /* --- п.3 самодиагностики: питание (Docs/06 §2 п.3, §2.1, этап M2.2) ---
+       Проверяется ПОСЛЕ датчика и карты: порядок пунктов фиксирован Docs/06 §2
+       («проверяются по порядку, первый неуспешный узел определяет код»).
+       bsp_power_init() настраивает ADC1 (VREFINT, канал 17, ADCCLK = PCLK2/4 =
+       21 МГц, выборка 84 циклов = 4.0 мкс, polling, БЕЗ DMA — Docs/03 §1) и
+       PVD 2.9 В с вектором PVD_IRQn. bsp_power_read_vdd_mv() делает одну
+       конверсию и пересчитывает VDD_mV = 3300 x VREFINT_CAL / raw по заводскому
+       слову 0x1FFF7A2A (stm32f4xx_ll_adc.h:258).
+       Отказ любого из трёх признаков — код 3 (Docs/06 §3, строка 3 вспышки):
+         - инициализация ADC1/PVD не прошла;
+         - замер не удался (raw == 0, таймаут АЦП, калибровочное слово нулевое);
+         - VDD < 3.00 В (предупредительный порог VREFINT);
+         - PWR_CSR_PVDO == 1, т.е. компаратор уже видит VDD < 2.9 В (аварийный
+           порог). Живой PVDO читается напрямую, а не через латч PVD_IRQn:
+           bsp_power_init() снимает pending-флаг вектора перед включением, чтобы
+           фронт момента включения компаратора не был принят за реальную
+           просадку (Docs/06 §2.1). */
+    bsp_iwdg_feed();
+    if (!bsp_power_init()) {
+        bsp_uart_printf("[BOOT] ERR: ADC1/PVD init failed (adc errors = %u) -> code 3\r\n",
+                        (unsigned int)bsp_power_error_count());
+        fault_blink_code(3u);
+    }
+
+    bsp_iwdg_feed();
+    vdd_mv = 0u; /* при отказе замера bsp_power_read_vdd_mv() значение не пишет */
+    vdd_ok = bsp_power_read_vdd_mv(&vdd_mv);
+    pvd_live = bsp_power_pvd_active();
+
+    if (!vdd_ok || vdd_mv < BSP_POWER_VDD_OK_MV || pvd_live) {
+        bsp_uart_printf("[BOOT] ERR: VDD = %u mV%s%s -> code 3\r\n",
+                        (unsigned int)vdd_mv,
+                        vdd_ok ? "" : " (read failed)",
+                        pvd_live ? ", PVD 2900 mV active" : "");
+        fault_blink_code(3u);
+    }
+
+    /* Успех тоже только строка UART (Docs/06 §1.1, §4): «[BOOT] VDD = 3280 mV OK» */
+    bsp_uart_printf("[BOOT] VDD = %u mV OK (VREFINT raw OK, PVD armed at %u mV)\r\n",
+                    (unsigned int)vdd_mv, (unsigned int)BSP_POWER_PVD_TRIP_MV);
+    boot_led_pulse(); /* шаг 8: питание в норме */
 
     /* --- настольный TEST.BIN (FA_CREATE_ALWAYS, один блок 4096 Б) УДАЛЁН ---
        (Docs/04 §1.1: FA_CREATE_ALWAYS truncate-ит лог и в прошивке ему не
@@ -1862,6 +2060,13 @@ int main(void)
             /* PB2 покоится выключен; вспышку 5 мс ставит write_ring_block()
                на каждый подтверждённый картой блок (Docs/06 §1) */
             led_recording_update(now);
+
+            /* Монитор питания (этап M2.2, Docs/06 §2.1): не чаще 1 замера
+               VREFINT в VDD_POLL_PERIOD_MS + живой/латчевый PVD на каждом
+               проходе. Дешевле антидребезга карты и не трогает SPI1/DMA2,
+               поэтому бюджет блока (Docs/03 §2.4) не удлиняет. Ставится РАНЬШЕ
+               потребителя, чтобы флаг успел попасть в штамп этого блока */
+            vdd_monitor_update(now);
 
             /* Потребитель (Docs/05 §2.2) gated состоянием: ОДИН блок за
                итерацию, включая stamp_block_header() с block_seq =

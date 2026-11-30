@@ -41,19 +41,22 @@
 /**
   * @brief This is the list of modules to be used in the HAL driver 
   *
-  * Включены ТОЛЬКО модули проекта (Docs/01 §4.2; аудит M1, V8; W-10):
-  * базовый HAL_MODULE_ENABLED плюс десять драйверов (CORTEX, DMA, GPIO,
-  * FLASH, IWDG, PWR, RCC, SD, SPI, UART). Сознательно выключены, в том числе:
-  * HAL_TIM_MODULE_ENABLED (TIM2 настраивается регистрами напрямую,
-  * src/main.c) и HAL_ADC_MODULE_ENABLED (включается только на M2 ради VREFINT,
-  * Docs/06 §2.1); HAL_RTC_* выключен — RTC вне объёма (Docs/04 §1.1).
+  * Включены ТОЛЬКО модули проекта (Docs/01 §4.2; аудит M1, V8; W-10; M2.2):
+  * базовый HAL_MODULE_ENABLED плюс одиннадцать драйверов (CORTEX, ADC, DMA,
+  * GPIO, FLASH, IWDG, PWR, RCC, SD, SPI, UART). Сознательно выключены, в том
+  * числе: HAL_TIM_MODULE_ENABLED (TIM2 настраивается регистрами напрямую,
+  * src/main.c) и HAL_RTC_* (RTC вне объёма, Docs/04 §1.1). HAL_ADC_MODULE_ENABLED
+  * ВКЛЮЧЕН на этапе M2.2 ради VREFINT (канал 17, polling, без DMA —
+  * Docs/06 §2.1, Docs/03 §1; src/bsp_power.c).
   * PlatformIO компилирует весь каталог Drivers/.../Src, и раньше в сборку
   * попадали ETH, MMC, USB (PCD/HCD), I2C/SMBUS, LTDC, CRYP и прочее: время
-  * сборки и поверхность случайных ссылок вместо десяти нужных драйверов.
+  * сборки и поверхность случайных ссылок вместо одиннадцати нужных драйверов.
   * --gc-sections вычищал их из образа, но не из компиляции.
   */
 #define HAL_MODULE_ENABLED  
-/* #define HAL_ADC_MODULE_ENABLED */
+#define HAL_ADC_MODULE_ENABLED
+/* M2.2 (Docs/06 §2.1, Docs/03 §1): ADC1 VREFINT (канал 17) читается опросом,
+   БЕЗ DMA; src/bsp_power.c. Строка выше — включение модуля. */
 /* #define HAL_CAN_MODULE_ENABLED */
 /* #define HAL_CAN_LEGACY_MODULE_ENABLED */
 /* #define HAL_CRC_MODULE_ENABLED */
