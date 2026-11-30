@@ -23,6 +23,15 @@ build/
 *.o
 *.d
 
+# Сессии VLOG с карты и артефакты разбора tools/vlog2csv.py:
+# LOG_*.BIN — файлы записей (покрываются *.bin, но названы явно: на
+# регистрозависимых ФС "*.bin" не ловит ".BIN"), *.csv — CSV сэмплов и
+# --fft-csv, *.png — --plot-out.
+LOG_*.BIN
+*.csv
+*.png
+__pycache__/
+
 # OS / editor junk
 Thumbs.db
 Desktop.ini
