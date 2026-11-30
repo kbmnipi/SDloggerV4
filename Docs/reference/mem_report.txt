@@ -1,97 +1,128 @@
 SDloggerV4 — отчёт по памяти (артефакт доказательства, находка A36 / открытый вопрос D3)
+Замер: 2026-11-30, код M2 + D1.4 (коммит 8077ff2 и позже). Прежняя линия от 2026-11-29 (D1.3)
+перекрыта этим отчётом; расчёт в Docs/01 §5.1 снят с этих цифр.
 
 Как получено (обе сборки обязаны пройти ASSERT скрипта линковщика):
   pio run -e release
   pio run -e debug
   arm-none-eabi-size -A .pio/build/release/firmware.elf
   arm-none-eabi-size -A .pio/build/debug/firmware.elf
+  (toolchain: %USERPROFILE%\.platformio\packages\toolchain-gccarmnoneeabi\bin)
 
-Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 1972 Б и для приёмки
-не годится — регулярка SIZEDATAREGEXP не видит секции .d1ram/.ccmram
-(scripts/link_layout.py:51-55). Достоверны только этот отчёт и ASSERT'ы
-scripts/STM32F405RGT6_CCM.ld:206-208.
+Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 3320 Б (только .data + .bss) и для
+приёмки не годится — регулярка SIZEDATAREGEXP не видит секции .d1ram/.ccmram
+(scripts/link_layout.py:52-55). Достоверны только этот отчёт и ASSERT'ы
+scripts/STM32F405RGT6_CCM.ld:207-209.
 
 ================================================================================
-release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-29
+release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30
 ================================================================================
 .pio\build\release\firmware.elf  :
 section               size        addr
 .isr_vector            392   134217728
-.text                24024   134218120
-.rodata                856   134242144
-.ARM.extab               0   134243000
-.ARM                     8   134243000
-.preinit_array           0   134243008
-.init_array              8   134243008
-.fini_array              4   134243016
+.text                28100   134218120
+.rodata               3100   134246220
+.ARM.extab               0   134249320
+.ARM                     8   134249320
+.preinit_array           0   134249328
+.init_array              8   134249328
+.fini_array              4   134249336
 .data                 1080   536870912
-.bss                   892   536871992
-.d1ram               71260   536872884
-._user_heap_stack     4096   536944144
-.ccmram                  0   268435456
-Total               102884
+.bss                  2240   536871992
+.d1ram               75356   536874232
+._user_heap_stack     4100   536949588
+.ccmram               1024   268435456
+.ARM.attributes         42           0
+.comment               126           0
+.debug_frame            96           0
+Total               115676
 
-Flash (.isr_vector + .text + .rodata + ...): 25960 Б (PlatformIO: 2.5 % из 1 МиБ)
+Flash (загружаемая образ-часть, по отчёту PlatformIO): 32280 Б (3.1 % из 1 МиБ)
 
 D1 SRAM (0x20000000, 131072 Б):
   .data               1080
-  .bss                 892
-  .d1ram             71260
-  ._user_heap_stack   4096   (MSP/heap минимум из .ld)
+  .bss                2240
+  .d1ram             75356
+  ._user_heap_stack   4100   (MSP-резерв: _Min_Stack_Size 4096 + 4 Б выравнивания конца)
   ----------------  -------
-  итого              77328   = 59.0 % D1, свободно 53744 Б
+  итого              82776   = 63.2 % D1, свободно 48296 Б
 
 CCM (0x10000000, 65536 Б):
-  .ccmram                0   — пуст: таблицы CRC32 в сборке ещё нет (D1.5)
+  .ccmram             1024   — таблица CRC32 crc_table[256] (src/crc32.c:20), этап D1.5
+                          свободно 64512 Б
 
 ================================================================================
 debug (-Og -g3)
 ================================================================================
-Идентично по ОЗУ: .data 1080, .bss 892, .d1ram 71260, ._user_heap_stack 4096,
-.ccmram 0. Flash: 27452 Б (2.6 %).
+Идентично по ОЗУ: .data 1080, .bss 2240, .d1ram 75356, ._user_heap_stack 4100,
+.ccmram 1024. Отличаются только загружаемые части: .text 29568 (vs 28100), .rodata 3100.
+Flash (PlatformIO): 33748 Б (3.2 %). Отдельно .debug_* = 1 170 438 Б — в flash не пишутся.
 
 ================================================================================
-Разбивка .d1ram = 71260 Б (по .pio/build/release/firmware.map)
+Прирост против прежней линии (2026-11-29, D1.3): +5448 Б D1, +1024 Б CCM
 ================================================================================
-.d1ram   0x200007b4  0x1165c   (сумма)
-  bsp_capture.o  0x200007b4      0xFC  (252)  g_tx_dummy[252]
-  log_ring.o     0x200008b0    0x10000  (65536) ring_buf[16][4096]
-  main.o         0x200108b0     0x1560  (5472)  = test_block 4096 + FATFS 560
-                                                + FIL 560 + spi_rx_buf[256]
-Проверка: 252 + 65536 + 5472 = 71260
+  .bss    892 → 2240    (+1348): g_log_name_used 1250 Б (битовая карта имён LOG_%04u.BIN,
+                      src/main.c:323) + ~98 Б состояние машины состояний (g_state, таймеры
+                      вспышек PB2) и счётчики D1.4 (L1, бюджет блока, g_log_name[13])
+  .d1ram  71260 → 75356 (+4096): log_file_header[4096] — заголовок файла VLOG (D1.5)
+  Flash   25960 → 32280 (+6320): контейнер VLOG + CRC32 + машина состояний + лестница D1.4
+  .ccmram 0 → 1024             : crc_table[256] (D1.5)
+
+================================================================================
+Разбивка .d1ram = 75356 Б (по .pio/build/release/firmware.map)
+================================================================================
+.d1ram          0x20000cf8  0x1265c   (сумма)
+  bsp_capture.o  0x20000cf8      0xFC    (252)   g_tx_dummy[252]
+  log_ring.o     0x20000df4    0x10000  (65536) ring_buf[16][4096]
+  main.o         0x20010df4     0x2560  (9568)  = test_block 4096 + log_file_header 4096
+                                                + FATFS 560 + FIL 560 + spi_rx_buf[256]
+Проверка: 252 + 65536 + 9568 = 75356. Конец .d1ram = 0x20013354, следом ._user_heap_stack
+(стек растёт вниз именно в 0x20013354 и ниже — то есть в ring_buf, см. предупреждение).
 
 ================================================================================
 Сводка .su (стек по функциям, release; -fstack-usage включён)
 ================================================================================
 Как получено:
   Get-ChildItem .pio\build\release -Recurse -Filter *.su
-  (каждая строка .su: "file:line:col:function<TAB>bytes")
+  (каждая строка .su: "file:line:col:function<TAB>bytes<TAB>storage")
 
-Функций с измеренным стеком: 452
-Максимум одной функции:      144 Б  (ff.c f_rename; в проекте не используется)
-Сумма по всем функциям:      5520 Б  (верхняя, заведомо недостижимая граница)
+Функций с измеренным стеком: 464
+Максимум одной функции:      160 Б  (main, src/main.c:1229)
+Сумма по всем функциям:      5688 Б  (верхняя, заведомо недостижимая граница)
+Топ по величине: 160 main | 144 f_rename | 128 f_unlink | 120 HAL_SD_InitCard |
+120 HAL_SD_GetCardStatus | 104 f_mkdir | 96 f_open | 80 HAL_SD_MspInit
+(f_rename / f_unlink / f_mkdir в проекте не вызываются.)
 
-Цепочка пути записки (значения по каждой функции, не сумма вложенности):
-   120  main                      (src/main.c:298)
+Цепочка пути записки (значение кадра каждой функции, не сумма вложенности):
+   160  main                      (src/main.c:1229)
     56  f_write                   (ff.c:3611)
-    32  disk_write                (diskio.c)
-    56  HAL_SD_WriteBlocks_DMA
-     8  SDIO_ConfigData
-     8  SDIO_SendCommand
-    16  HAL_DMA_Start_IT
-    16  bsp_sdio_wait_transfer
-    16  bsp_sdio_abort_recover
-     8  HAL_SD_GetCardState
-    24  f_sync
-    96  f_open / 72 f_stat / 32 f_mount   (путь инициализации)
-    20  ring_push_sample          (путь ISR-производителя)
-    24  drv_bmi160_get_fifo_length, 40 bmi160_write_reg, 32 bmi160_read_reg
-Итого по последовательной цепочке записки: ~360 Б, плюс фреймы вложенных
-прерываний (аппаратный exception frame 8 слов = 32 Б на каждое вложенное ISR).
+    32  disk_write                (diskio.c:198)
+    56  HAL_SD_WriteBlocks_DMA    (stm32f4xx_hal_sd.c:1290)
+     8  SDIO_ConfigData           (stm32f4xx_ll_sdmmc.c:415)
+     8  SDIO_SendCommand          (stm32f4xx_ll_sdmmc.c:347)
+    16  HAL_DMA_Start_IT          (stm32f4xx_hal_dma.c:451)
+    16  bsp_sdio_wait_transfer    (src/bsp_sdio.c:541)
+    16  bsp_sdio_abort_recover    (src/bsp_sdio.c:571)
+     8  HAL_SD_GetCardState       (stm32f4xx_hal_sd.c:2322)
+    24  f_sync                    (ff.c:3732)
+    96  f_open / 32 f_mount       (путь старта сессии)
+    20  ring_push_sample          (src/log_ring.c:43, путь производителя)
+     8  ring_seal_partial         (src/log_ring.c:126)
+     4  crc32_update              (src/crc32.c:37)
+    24  drv_bmi160_get_fifo_length(src/drv_bmi160.c:268)
+     0  EXTI9_5_IRQHandler (stm32f4xx_it.c:97) / 0 TIM2_IRQHandler (stm32f4xx_it.c:194)
+        — собственного кадра не имеют, только вложенный exception frame
 
-ВНИМАНИЕ (проверка не закрыта): сумма .su = 5520 Б больше резерва MSP 4096 Б,
+ВНИМАНИЕ: write_ring_block() / stamp_block_header() / recover_session() отдельной строки в
+.su не имеют — при -O2 они встроены в main, их локажи входят в его 160 Б.
+
+Итого по самой глубокой последовательной цепочке записки:
+main(160) + f_write(56) + disk_write(32) + HAL_SD_WriteBlocks_DMA(56) + SDIO_ConfigData(8)
+≈ 312 Б; с f_sync-веткой — порядка 330 Б, плюс по 32 Б (8 слов) на каждый вложенный ISR.
+
+ВНИМАНИЕ (проверка не закрыта): сумма .su = 5688 Б больше резерва MSP 4096 Б,
 поэтому «пик стека < 4 КиБ» этим отчётом НЕ доказывается. Статический расчёт
 пиковой цепочки вызовов с учётом вложенности ISR — работа этапа D1.6. Переполнение
-стека в текущей раскладке растёт вниз в .d1ram (ring_buf, spi_rx_buf, FATFS.win,
-FIL.buf в диапазоне 0x200007b4..0x20011E10), то есть в DMA-буферы: проявится
-порчей данных, а не падением (Docs/01 §5.1).
+стека в текущей раскладке растёт вниз в .d1ram (range 0x20000cf8..0x20013354: g_tx_dummy,
+ring_buf, test_block, log_file_header, FATFS.win, FIL.buf, spi_rx_buf), то есть в DMA-буферы:
+проявится порчей данных, а не падением (Docs/01 §5.1).
