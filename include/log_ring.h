@@ -42,8 +42,18 @@ extern "C" {
    consumer (stamp_block_header в src/main.c) заполняет остальные поля. */
 /** Смещение sample_count (u16, little-endian) в заголовке блока (Docs/04 §3). */
 #define RING_HEADER_SAMPLE_COUNT_OFF 0x08u
+/** Смещение sample_index (u32, little-endian) в заголовке блока (Docs/04 §3,
+    находка A19): публикуется кольцом на момент seal блока (D1.2b). */
+#define RING_HEADER_SAMPLE_INDEX_OFF 0x04u
 /** Смещение flags (u8) в заголовке блока (Docs/04 §3). */
 #define RING_HEADER_FLAGS_OFF 0x0Au
+/** Бит OVERFLOW в flags = 0x01, бит 0 (Docs/04 §3.1, производитель — кольцо):
+    выставленный бит лежит в СЛЕДУЮЩЕМ публикуемом слоте (D1.2b). */
+#define RING_FLAG_OVERFLOW 0x01u
+/** Бит SENSOR_OVR в flags = 0x02, бит 1 (Docs/04 §3.1, производитель — захват):
+    выставляет bsp_capture (fifo_bytes >= 1015 или skip-кадр 0x40, Docs/02 §4 B6)
+    в ТЕКУЩИЙ набираемый слот (D1.2b). */
+#define RING_FLAG_SENSOR_OVR 0x02u
 /** Бит PARTIAL в flags = 0x04, бит 2 (Docs/04 §3.1, производитель — seal). */
 #define RING_FLAG_PARTIAL 0x04u
 /** Sentinel: PARTIAL-блок не публиковался (индексы слотов — 0..15). */
@@ -58,6 +68,18 @@ extern "C" {
  * sealed_slot/sealed_samples — слепок только что опубликованного PARTIAL-блока
  * (ring_seal_partial): consumer обязан прочитать sample_count именно с того
  * слота, иначе счётчик утёк бы в заголовок целого блока.
+ *
+ * slot_flags/slot_grid (D1.2b) — состояние ПУБЛИКУЕМОГО слота (slot_grid —
+ * индекс слота, а не head/tail):
+ *   slot_flags: накопленные биты заголовка Docs/04 §3.1 для этого слота —
+ *     SENSOR_OVR выставляется в ТЕКУЩИЙ набираемый слот, OVERFLOW — в слот,
+ *     следующий за сброшенным, PARTIAL — seal'ом; consumer читает их через
+ *     ring_pending_flags() и гасит только после подтверждения записи картой.
+ *   slot_grid: снимок счётчика сетки ODR (g_grid) на момент публикации слота —
+ *     это sample_index заголовка (Docs/04 §3, находка A19): сетка продвигается
+ *     на 1 за принятый сэмпл ring_push_sample() и на учтённую потерю
+ *     ring_report_sample_loss()/ring_note_dropped_block() (Docs/04 §3:
+ *     lost = sample_index[k+1] - (sample_index[k] + sample_count[k]) >= 0).
  */
 typedef struct {
     volatile uint16_t head;
@@ -66,6 +88,12 @@ typedef struct {
     volatile uint32_t overflow_count;
     volatile uint16_t sealed_slot;
     volatile uint16_t sealed_samples;
+    /* Сетка ODR: принятые сэмплы + учтённые потери (Docs/04 §3). monotonically
+       increasing; обнуляется только ring_init() (старт сессии). */
+    volatile uint32_t grid;
+    /* Биты заголовка и снимок сетки по слотам (индекс слота 0..15) */
+    uint8_t slot_flags[RING_BLOCK_COUNT];
+    uint32_t slot_grid[RING_BLOCK_COUNT];
 } ring_state_t;
 
 /** Сброс состояния кольца: head = tail = 0, счётчики обнулены. */
@@ -128,6 +156,48 @@ bool ring_seal_partial(void);
  * не выставлять.
  */
 uint16_t ring_sealed_samples(void);
+
+/* --- флаги слота и сетка ODR (Docs/04 §3/§3.1, этап D1.2b) --- */
+
+/**
+ * Флаги ТЕКУЩЕГО набираемого слота (head): bit 1 SENSOR_OVR (кольцо хранит,
+ * выставляет захват), bit 0 OVERFLOW (выставляет кольцо при сбросе блока),
+ * bit 2 PARTIAL (выставляет seal в публикуемом слоте).
+ * ring_slot_flags() — набираемый слот (производитель);
+ * ring_pending_flags() — слот потребителя (tail), готовые в заголовок блока.
+ */
+uint8_t ring_slot_flags(void);
+uint8_t ring_pending_flags(void);
+
+/**
+ * Погасить накопленные флаги слота tail. Вызывать ТОЛЬКО после подтверждения
+ * записи картой (FR_OK и bw == 4096), сразу после ring_advance_tail():
+ * флаги уже отданы своему блоку и не имеют права «протечь» в следующий.
+ */
+void ring_clear_pending_flags(void);
+
+/**
+ * Производитель (ISR-захват) сообщает кольцу об УЧТЁННОЙ ПОТЕРЕ сэмплов
+ * сетки ODR (Docs/04 §3): skip-кадр 0x40, потерянный хвост пакета,
+ * сброшенный кольцом блок (680). grid += samples — следующий опубликованный
+ * блок получит sample_index с видимым скачком (lost >= 0).
+ * sensor_ovr != 0 — тот же момент поднимает бит SENSOR_OVR в текущем
+ * набираемом слоте (Docs/04 §3.1 бит 1: fifo_bytes >= 1015 или 0x40,
+ * находка B6 — один аккумулятор на оба случая).
+ */
+void ring_report_sample_loss(uint16_t samples, bool sensor_ovr);
+
+/**
+ * Кольцо само сообщило о СБРОШЕННОМ БЛОКЕ (переполнение, Docs/05 §2 п.1):
+ * overflow_count++, grid += 680 (потеря принятых в сброшенный слот сэмплов),
+ * бит OVERFLOW выставляется в СЛЕДУЮЩИЙ публикуемый слот (Docs/04 §3.1 бит 0).
+ * Ветки: ring_push_sample (блок заполнен, места нет) и ring_seal_partial
+ * (публикация хвоста не прошла). Наружу — ring_overflow_count() (UART-отчёт).
+ */
+void ring_note_dropped_block(void);
+
+/** Снимок сетки ODR (принятые + учтённые потери). Диагностика UART/STOPPED. */
+uint32_t ring_producer_grid(void);
 
 #ifdef __cplusplus
 }

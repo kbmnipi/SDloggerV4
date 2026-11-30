@@ -105,9 +105,13 @@
  *   продолжить запись после возврата карты без перезапуска.
  *   STOPPED: файл уже закрыт, ничего не теряется — возврат в IDLE разрешён,
  *   а старт следующей сессии блокирует тот же gate.
- * Ещё НЕ делаются (следующие шаги): флаги SENSOR_OVR/VDD_LOW и реальная
- * temp_i8 (Docs/04 §3.1, §3) — D1.2b; маска заголовков 0xFC в парсере
- * (Docs/02 §4, находка A12) — D1.2b.
+ * Ещё НЕ делаются (следующие шаги): флаг VDD_LOW (Docs/04 §3.1 бит 3 —
+ * VREFINT/PVD, этап M2) и tools/vlog2csv.py (Docs/04 §4, этап M2).
+ * Закрыто на D1.2b (2026-11-30): маска заголовков 0xFC в парсере
+ * (Docs/02 §4, находка A12); связка SENSOR_OVR -> слот кольца -> flags
+ * заголовка блока и учёт потерянных сэмплов в sample_index (Docs/04 §3/§3.1);
+ * реальная temp_i8 тихого окна производителя (Docs/02 §5,Docs/04 §3) —
+ * g_last_temp_i8 вместо заглушки VLOG_TEMP_I8_DUMMY (удалена).
  *
  * Машина состояний M2 (Docs/05 §1 «Вариант А», Docs/06 §1, §1.2):
  *   BOOT      — самодиагностика (PB2 100 мс горит / 200 мс пауза на каждом
@@ -314,29 +318,39 @@ typedef enum {
 #define VLOG_FIFO_CONFIG_1 0x50u
 #define VLOG_SENSOR_CHIP_ID BMI160_CHIP_ID
 
-/* --- заголовок блока (M2, Docs/04 §3) --- */
+/* --- заголовок блока (M2, Docs/04 §3; флаги и sample_index — D1.2b) --- */
 #define VLOG_BLOCK_SEQ_OFF 0x00u        /* u32: 0, 1, 2, ... */
-#define VLOG_SAMPLE_INDEX_OFF 0x04u     /* u32: позиция в сетке ODR (находка A19) */
+#define VLOG_SAMPLE_INDEX_OFF 0x04u     /* u32: НЕ пишет consumer — публикует
+                                           кольцо (ring_publish_slot, D1.2b):
+                                           снимок сетки ODR слота на момент
+                                           публикации (Docs/04 §3, A19) */
 #define VLOG_SAMPLE_COUNT_OFF 0x08u     /* u16: 680 для целых блоков */
 #define VLOG_FLAGS_OFF 0x0Au            /* u8: биты 3..0, резерв 7..4 обязан быть 0 */
-#define VLOG_FLAG_OVERFLOW 0x01u        /* бит 0: блоки, сброшенные кольцом (§3.1) */
+#define VLOG_FLAG_OVERFLOW 0x01u        /* бит 0: кольцо (ring_note_dropped_block),
+                                           flag уже лежит в слоте (Docs/04 §3.1, D1.2b) */
+#define VLOG_FLAG_SENSOR_OVR 0x02u      /* бит 1: захват (fifo>=1015 / 0x40 / 0x80 0x00),
+                                           flag уже лежит в слоте (Docs/04 §3.1, D1.2b) */
 #define VLOG_FLAG_PARTIAL 0x04u         /* бит 2: неполный последний блок (§3.1, seal) */
 #define VLOG_TEMP_I8_OFF 0x0Bu          /* i8: температура датчика в °C, точность ±1 °C */
 #define VLOG_BLOCK_CRC_OFF 0x0Cu        /* u32: CRC32 от байт 0x10..0xFFF (§3.2) */
 #define VLOG_PAYLOAD_SIZE (RING_BLOCK_SIZE - RING_HEADER_SIZE) /* 4080 Б */
 
-/* temp_i8 = 23 °C — ВРЕМЕННОЕ ЗНАЧЕНИЕ (dummy): регистр температуры датчика
-   (TEMP8, Docs/02 §5) bsp_capture ещё не передаёт потребителю. Реальное значение
-   подключается вместе с флагом SENSOR_OVR (этап D1.2/D1.3). */
-#define VLOG_TEMP_I8_DUMMY 23
+/* temp_i8 = g_last_temp_i8 (Docs/02 §5,Docs/04 §3, этап D1.2b): производитель
+   читает датчик в тихом окне (bsp_capture_service_temperature_isr ->
+   drv_bmi160_read_temp_i8_isr), consumer только забирает значение.
+   Заглушка VLOG_TEMP_I8_DUMMY = 23 удалена. */
 
-/* Кто выставляет биты flags (Docs/04 §3.1):
-   бит 0 OVERFLOW  — ring_overflow_count(), реализован ниже;
-   бит 1 SENSOR_OVR — bsp_capture_sensor_ovr_count() / skip-кадр 0x40 (D1.2/D1.3);
-   бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
-   бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1).
-   Каждый из них обязан попасть в заголовок на своём этапе, а не молчать
-   (rules/03-discipline «No silent failures»). */
+/* Кто выставляет биты flags (Docs/04 §3.1, связка закрыта на D1.2b):
+    бит 0 OVERFLOW  — кольцо: ring_note_dropped_block() помечает СЛЕДУЮЩИЙ
+                       публикуемый слот; consumer забирает через
+                       ring_pending_flags() и гасит после подтверждения записи;
+    бит 1 SENSOR_OVR — захват: bsp_capture (fifo >= 1015, skip-кадр 0x40,
+                       маркер 0x80 0x00, сбой FIFO_LENGTH) помечает ТЕКУЩИЙ
+                       набираемый слот (ring_report_sample_loss);
+    бит 2 PARTIAL   — ring_seal_partial() при штатном STOPPED (Docs/05 §1);
+    бит 3 VDD_LOW   — монитор питания VREFINT/PVD (Docs/06 §2.1) — ЖДЁТ этап M2.
+    Каждый из выставленных битов обязан попасть в заголовок, а не молчать
+    (rules/03-discipline «No silent failures»). */
 
 /* Настольный test_block[4096] (запись TEST.BIN) УДАЛЁН на этапе D1.6:
    тестового файла в прошивке больше нет, настольная проверка пути записи
@@ -382,12 +396,6 @@ static uint8_t g_log_name_used[(LOG_NAME_MAX_INDEX + 1u + 7u) / 8u];
    Оба — не DMA-контекст: обычная .bss, не .d1ram (Docs/01 §5) */
 static uint32_t g_blocks_written;
 static uint32_t g_write_errors;
-
-/* Снимок ring_overflow_count() на момент последнего сдвига tail (Docs/04 §3.1,
-   бит 0 OVERFLOW): прирост счётчика между блоками = сброшенные производителем
-   блоки, флаг обязан попасть в СЛЕДУЮЩИЙ публикуемый блок, а не молчать.
-   Это НЕ DMA-контекст: обычная .bss (Docs/01 §5). */
-static uint32_t g_ring_ovr_at_last_advance;
 
 /* Последний код FatFs сбойной записи (антифлуд UART): сравнение «изменился ли
    код» живёт в write_ring_block(), которую вызывают и рабочий цикл RECORDING,
@@ -646,23 +654,25 @@ static void build_file_header(void)
 }
 
 /**
-  * Заполнить 16-байтный заголовок блока (Docs/04 §3).
+  * Заполнить поля 16-байтного заголовка блока, кроме sample_index (Docs/04 §3):
   *   block_seq      — счётчик целых блоков, первый блок данных = 0;
-  *   sample_index   — номинальная позиция в сетке ODR (находка A19). На этом
-  *                    этапе потерь нет, поэтому строго k * 680; когда
-  *                    производитель начнёт учитывать потерянные сэмплы, шаг
-  *                    становится 1 + lost (правило §3: lost >= 0);
+  *   sample_index   — НЕ пишет consumer (D1.2b): кольцо публикует снимок сетки
+  *                    ODR в ring_publish_slot() на момент публикации слота
+  *                    (Docs/04 §3, находка A19: продвигается на 1 за принятый
+  *                    сэмпл и за каждый учтённый потерянный — skip-кадр 0x40,
+  *                    засчитанный хвост пакета, 680 за сброшенный блок);
   *   sample_count   — 680 для целого блока; 1..679 для PARTIAL-блока, который
   *                    опубликовал ring_seal_partial(). Значение передаётся
   *                    ЯВНО (из ring_sealed_samples()), иначе stamp затёр бы
   *                    счётчик seal'а и нарушил проверку Docs/04 §3.2 п.3;
-  *   flags          — бит 0 OVERFLOW: кольцо сообщило о сброшенном блоке после
-  *                    последнего сдвига tail -> флаг идёт в СЛЕДУЮЩИЙ
-  *                    публикуемый блок (Docs/04 §3.1); бит 2 PARTIAL — seal
-  *                    (Docs/04 §3.1); биты 1, 3 — на своих этапах
-  *                    (см. define VLOG_FLAGS_OFF выше);
-  *   temp_i8        — 23 °C, временное значение (реальный пересчёт температуры
-  *                    датчика — Docs/02 §5, bsp_capture его ещё не передаёт);
+  *   flags          — накопленные кольцом биты слота (Docs/04 §3.1, D1.2b):
+  *                    бит 0 OVERFLOW и бит 1 SENSOR_OVR уже лежат в слоте
+  *                    (ring_pending_flags()), бит 2 PARTIAL дописывает seal.
+  *                    Consumer обязан сохранить эти биты как есть — ни один
+  *                    выставленный событие flag не имеет права остаться нулём;
+  *   temp_i8        — g_last_temp_i8 (Docs/02 §5,Docs/04 §3, D1.2b): значение
+  *                    читает производитель в тихом окне (drv_bmi160_read_temp_i8_isr,
+  *                    пересчёт с явной обработкой знака, находка A32);
   *   crc32_payload  — CRC32 от 4080 байт нагрузки 0x10..0xFFF, заголовок CRC
   *                    не покрыт (решение §3.2 — не расширять).
   * Порядок фиксирован: поля заголовка -> CRC по нагрузке -> crc32_payload.
@@ -673,10 +683,9 @@ static void stamp_block_header(uint8_t *block, uint32_t block_seq, uint16_t samp
                                uint8_t flags)
 {
     vlog_put_u32(&block[VLOG_BLOCK_SEQ_OFF], block_seq);
-    vlog_put_u32(&block[VLOG_SAMPLE_INDEX_OFF], block_seq * RING_SAMPLES_PER_BLOCK);
     vlog_put_u16(&block[VLOG_SAMPLE_COUNT_OFF], sample_count);
     block[VLOG_FLAGS_OFF] = flags;
-    block[VLOG_TEMP_I8_OFF] = (uint8_t)VLOG_TEMP_I8_DUMMY;
+    block[VLOG_TEMP_I8_OFF] = (uint8_t)g_last_temp_i8;
 
     /* CRC считается ПОСЛЕ заполнения заголовка и только по нагрузке
        0x10..0xFFF (заголовок CRC не покрыт, Docs/04 §3.2) */
@@ -954,7 +963,10 @@ typedef enum {
  *
  * sample_count/бит PARTIAL берутся из ring_sealed_samples(): 0 — обычный целый
  * блок (680), иначе seal опубликовал неполный блок и его счётчик обязан попасть
- * в заголовок вместо 680 (Docs/04 §3.2 п.3).
+ * в заголовок вместо 680 (Docs/04 §3.2 п.3). Флаги OVERFLOW/SENSOR_OVR берутся
+ * из кольца (ring_pending_flags(),Docs/04 §3.1, D1.2b) и гасятся только после
+ * подтверждения записи (ring_clear_pending_flags): выставленный событие flag
+ * не имеет права «протечь» в следующий блок или молча потеряться.
  *
  * Внутри f_write работает L0 — 3 попытки с abort_recover (Docs/03 §2.6 п.1,
  * lib/FatFs/diskio.c). Сюда возвращается FR_DISK_ERR, и лестница продолжается
@@ -963,20 +975,13 @@ typedef enum {
 static write_result_t write_ring_block(void)
 {
     uint8_t *block_ptr = ring_tail_ptr();
-    uint32_t ovr = ring_overflow_count();
     uint32_t svc_start = HAL_GetTick();
     uint16_t sealed = ring_sealed_samples();
     uint16_t sample_count = RING_SAMPLES_PER_BLOCK;
-    uint8_t flags = 0u;
+    uint8_t flags = ring_pending_flags(); /* Docs/04 §3.1 биты 0..1 из слота (D1.2b) */
     uint32_t svc;
     UINT bw = 0u;
     FRESULT wr;
-
-    /* Docs/04 §3.1 бит 0: кольцо сбросило блок после последнего подтверждения
-       записи -> OVERFLOW в этот (следующий) блок */
-    if (ovr != g_ring_ovr_at_last_advance) {
-        flags |= VLOG_FLAG_OVERFLOW;
-    }
 
     /* Docs/04 §3.1 бит 2: слот tail — опубликованный seal'ом PARTIAL-блок */
     if (sealed != 0u) {
@@ -1015,9 +1020,10 @@ static write_result_t write_ring_block(void)
 
     ring_advance_tail();
     g_blocks_written++;
-    /* Флаг OVERFLOW отдан этому блоку: снимок счётчика переносится на момент
-       подтверждения записи (следующий блок стартует с 0 по бит 0) */
-    g_ring_ovr_at_last_advance = ovr;
+    /* Флаги OVERFLOW/SENSOR_OVR отданы этому блоку: накопленные биты слота
+       гасятся только здесь — после подтверждения записи картой (Docs/04 §3.1,
+       D1.2b), следующий блок стартует с пустого набора флагов */
+    ring_clear_pending_flags();
 
     /* PB2: вспышка на подтверждённый блок (Docs/06 §1, RECORDING) */
     led_record_flash(HAL_GetTick());
@@ -1172,7 +1178,8 @@ static bool start_recording(void)
     g_blocks_written = 0u;
     g_write_errors = 0u;
     g_last_write_fr = FR_OK;
-    g_ring_ovr_at_last_advance = ring_overflow_count(); /* 0 после ring_init */
+    /* ring_init() обнулил сетку ODR, флаги слотов и снимки sample_index
+       (Docs/04 §3, D1.2b) — сессия стартует с grid = 0 и пустых флагов */
     g_l1_recoveries = 0u;
     g_service_max_ms = 0u;
     g_service_total_ms = 0u;
@@ -1812,7 +1819,9 @@ int main(void)
 
             /* Потребитель (Docs/05 §2.2) gated состоянием: ОДИН блок за
                итерацию, включая stamp_block_header() с block_seq =
-               g_blocks_written и sample_index = k * 680 (Docs/04 §3) */
+               g_blocks_written; sample_index публикует кольцо (снимок сетки
+               ODR слота, D1.2b), флаги OVERFLOW/SENSOR_OVR — из слота,
+               temp_i8 — из g_last_temp_i8 (Docs/04 §3) */
             if (ring_block_ready()) {
                 switch (write_ring_block()) {
                 case WRITE_OK:

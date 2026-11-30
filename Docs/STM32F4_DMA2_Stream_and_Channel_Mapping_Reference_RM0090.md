@@ -11,8 +11,8 @@
 
 | Peripheral | Function | Stream | CHSEL | Priority | Implemented in |
 |---|---|---|---|---|---|
-| **SPI1_RX** | BMI160 `FIFO_DATA` burst receive | DMA2 **Stream 0** | **3** | `VERY_HIGH` | `src/bsp_capture.c:30-36` |
-| **SPI1_TX** | dummy-byte clocking | DMA2 **Stream 3** | **3** | `VERY_HIGH` | `src/bsp_capture.c:31-32` |
+| **SPI1_RX** | BMI160 `FIFO_DATA` burst receive | DMA2 **Stream 0** | **3** | `VERY_HIGH` | `src/bsp_capture.c:74-80` |
+| **SPI1_TX** | dummy-byte clocking | DMA2 **Stream 3** | **3** | `VERY_HIGH` | `src/bsp_capture.c:75-76` |
 | **SDIO** | MicroSD 4-bit read/write | DMA2 **Stream 6** | **4** | `MEDIUM` | `src/bsp_sdio.c:32-34` |
 | **ADC1** (`VREFINT`, M2) | VDD monitoring | **no DMA** — polling | — | — | `Docs/03 §1`, `Docs/06 §2` |
 

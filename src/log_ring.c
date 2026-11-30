@@ -5,7 +5,10 @@
  * в CCM их размещать нельзя.
  *
  * Порядок записи одного блока:
- *   байты 0..15    — заголовок (заполняется на этапе SDIO/FatFs, здесь не трогаем)
+ *   байты 0..15    — заголовок: sample_index публикует кольцо (ring_publish_slot,
+ *                    D1.2b), flags накапливает кольцо по слотам ( Docs/04 §3.1),
+ *                    остальные поля заполняет consumer (stamp_block_header в
+ *                    src/main.c) перед f_write
  *   байты 16..4095 — 680 сэмплов по 6 байт {x, y, z}, little-endian
  */
 
@@ -30,6 +33,14 @@ static void ring_put_i16(uint8_t *dst, int16_t value)
     dst[1] = (uint8_t)((raw >> 8) & 0xFFu);
 }
 
+static void ring_put_u32(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFu);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((value >> 16) & 0xFFu);
+    dst[3] = (uint8_t)(value >> 24);
+}
+
 void ring_init(void)
 {
     g_ring.head = 0u;
@@ -38,6 +49,59 @@ void ring_init(void)
     g_ring.overflow_count = 0u;
     g_ring.sealed_slot = RING_NO_SEALED_SLOT;
     g_ring.sealed_samples = 0u;
+    g_ring.grid = 0u;
+
+    /* Флаги и снимки сетки публикуются только из опубликованных слотов;
+       после init head == tail == 0, но мусор на всякий случай гасится
+       (запрет «молчаливых» состояний, rules/03-discipline) */
+    for (uint32_t i = 0u; i < RING_BLOCK_COUNT; i++) {
+        g_ring.slot_flags[i] = 0u;
+        g_ring.slot_grid[i] = 0u;
+    }
+}
+
+/**
+ * Публикация заполненного слота (Docs/05 §2 п.1): написать снимок сетки
+ * ODR в sample_index заголовка (Docs/04 §3, находка A19 — позиция ПЕРВОГО
+ * сэмпла слота), __DMB(), и только потом head = (head + 1) & 15.
+ *
+ * Порядок «заголовок -> барьер -> head» обязателен: consumer увидит блок
+ * только после сдвига head и обязан застать уже готовый sample_index.
+ * Остальные поля заголовка (block_seq, sample_count, flags, temp_i8,
+ * crc32_payload) заполняет consumer (stamp_block_header в src/main.c);
+ * seal дописывает sample_count/PARTIAL до вызова этой функции.
+ */
+static void ring_publish_slot(uint8_t slot)
+{
+    ring_put_u32(&ring_buf[slot][RING_HEADER_SAMPLE_INDEX_OFF], g_ring.grid);
+
+    __DMB();
+
+    g_ring.head = (uint16_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
+    g_ring.current_block_samples = 0u;
+}
+
+/**
+ * Кольцо сообщило о СБРОШЕННОМ БЛОКЕ (переполнение, Docs/05 §2 п.1):
+ * overflow_count++, grid += 680 (учтённая потеря принятых в сброшенный слот
+ * сэмплов — Docs/04 §3), бит OVERFLOW в СЛЕДУЮЩИЙ публикуемый слот
+ * (Docs/04 §3.1 бит 0). Вызывается из ring_push_sample (блоку нет места)
+ * и из ring_seal_partial (публикации хвоста нет места).
+ */
+void ring_note_dropped_block(void)
+{
+    uint8_t next_slot;
+
+    g_ring.overflow_count++;
+
+    /* Целый сброшенный блок = 680 потерянных сэмплов сетки (Docs/04 §3, D1.2b) */
+    g_ring.grid += RING_SAMPLES_PER_BLOCK;
+
+    /* OVERFLOW обязан попасть в СЛЕДУЮЩИЙ публикуемый блок (Docs/04 §3.1):
+       помечаем будущий слот (head + 1) & 15. Тот же слот уже может нести
+       SENSOR_OVR, набранный во время этого блока — биты OR'ятся. */
+    next_slot = (uint8_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
+    g_ring.slot_flags[next_slot] |= RING_FLAG_OVERFLOW;
 }
 
 bool ring_push_sample(int16_t x, int16_t y, int16_t z)
@@ -57,6 +121,9 @@ bool ring_push_sample(int16_t x, int16_t y, int16_t z)
     ring_put_i16(dst + 2u, y);
     ring_put_i16(dst + 4u, z);
 
+    /* Сетка ODR: +1 за каждый принятый сэмпл (Docs/04 §3) */
+    g_ring.grid++;
+
     slot++;
     if (slot < RING_SAMPLES_PER_BLOCK) {
         g_ring.current_block_samples = slot;
@@ -67,21 +134,22 @@ bool ring_push_sample(int16_t x, int16_t y, int16_t z)
        Docs/05 §2 п.1 — при полном кольце новый блок сбрасывается, датчик
        не останавливается, потеря помечается флагом OVERFLOW (Docs/04 §3). */
     if ((((g_ring.head + 1u) & RING_BLOCK_MASK) == g_ring.tail)) {
-        g_ring.overflow_count++;
-        g_ring.current_block_samples = 0u;
+        /* 680 принятых в сброшенный слот сэмплов — учтённая потеря:
+           grid += 680 делает скачок видимым в sample_index следующего
+           опубликованного блока (Docs/04 §3), бит OVERFLOW уходит в
+           СЛЕДУЮЩИЙ публикуемый слот (Docs/04 §3.1 бит 0) */
+        ring_note_dropped_block();
         return true;
     }
 
     /* Барьер перед публикацией индекса (Docs/05 §2 п.1: «заполняем заголовок
        блока, делаем __DMB() и сдвигаем head»): все 4080 байт полезной нагрузки
-       блока обязаны стать видимыми в памяти ДО того, как head объявит блок
-       готовым — потребитель (запись на карту по head/tail, SDIO-DMA читает слот
-       напрямую) иначе может начать читать блок раньше, чем в нём лежат данные.
-       Ветку переполнения выше это не касается: сброшенный блок не публикуется. */
-    __DMB();
-
-    g_ring.head = (uint16_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
-    g_ring.current_block_samples = 0u;
+       блока и снимок sample_index обязаны стать видимыми в памяти ДО того,
+       как head объявит блок готовым — потребитель (запись на карту по head/tail,
+       SDIO-DMA читает слот напрямую) иначе может начать читать блок раньше,
+       чем в нём лежат данные. Ветку переполнения выше это не касается:
+       сброшенный блок не публикуется. */
+    ring_publish_slot(g_ring.head);
 
     return true;
 }
@@ -89,6 +157,45 @@ bool ring_push_sample(int16_t x, int16_t y, int16_t z)
 uint32_t ring_overflow_count(void)
 {
     return g_ring.overflow_count;
+}
+
+void ring_report_sample_loss(uint16_t samples, bool sensor_ovr)
+{
+    if (samples != 0u) {
+        g_ring.grid += samples;
+    }
+    if (sensor_ovr) {
+        /* Docs/04 §3.1 бит 1: в ТЕКУЩИЙ набираемый слот */
+        g_ring.slot_flags[g_ring.head] |= RING_FLAG_SENSOR_OVR;
+    }
+}
+
+uint8_t ring_slot_flags(void)
+{
+    return g_ring.slot_flags[g_ring.head];
+}
+
+uint8_t ring_pending_flags(void)
+{
+    return g_ring.slot_flags[g_ring.tail];
+}
+
+void ring_clear_pending_flags(void)
+{
+    uint8_t slot = (uint8_t)g_ring.tail;
+
+    /* Слот гасится ПОСЛЕ ring_advance_tail(): без критической секции ISR-производитель
+       мог бы вставить SENSOR_OVR в уже отданный слот между сдвигом tail и
+       очисткой (и флаг молча пропал бы, или наоборот протёк в переиспользованный
+       слот). Секция короткая — одна запись байта. */
+    __disable_irq();
+    g_ring.slot_flags[slot] = 0u;
+    __enable_irq();
+}
+
+uint32_t ring_producer_grid(void)
+{
+    return g_ring.grid;
 }
 
 /* --- consumer-API кольца (Docs/05 §2.2, находка B5, этап D1.3) ---
@@ -141,8 +248,14 @@ bool ring_seal_partial(void)
             /* Слот tail не освобождён: публикация сделала бы head == tail,
                кольцо объявилось бы пустым и 15 ещё не записанных блоков
                потерялись бы молча. Терять хвост 1..679 сэмплов лучше, чем
-               целые блоки; потеря учтена, а не промолчана. */
-            g_ring.overflow_count++;
+               целые блоки; потеря учтена, а не промолчана. Хвост принятых
+               сэмплов (used) ещё НЕ учтён в сетке (ring_push_sample считает
+               grid по факту записи в слот) — учитываем его здесь; потеря
+               ЦЕЛЫХ сброшенных блоков учтена их собственными событиями
+               ring_note_dropped_block (Docs/04 §3). */
+            ring_note_dropped_block();
+            g_ring.grid += used;
+            g_ring.current_block_samples = 0u;
         } else {
             block = ring_buf[g_ring.head];
 
@@ -166,12 +279,9 @@ bool ring_seal_partial(void)
             g_ring.sealed_slot = g_ring.head;
             g_ring.sealed_samples = used;
 
-            /* Барьер перед публикацией индекса — то же правило, что у
-               ring_push_sample (Docs/05 §2 п.1) */
-            __DMB();
-
-            g_ring.head = (uint16_t)((g_ring.head + 1u) & RING_BLOCK_MASK);
-            g_ring.current_block_samples = 0u;
+            /* Барьер перед публикацией индекса + снимок sample_index —
+               то же правило, что у ring_push_sample (Docs/05 §2 п.1) */
+            ring_publish_slot(g_ring.head);
             published = true;
         }
     }

@@ -32,6 +32,16 @@
 #define BMI160_REG_INT_OUT_CTRL 0x53u
 #define BMI160_REG_INT_MAP_1 0x56u
 
+/* Температура (Docs/02 §2/§5, этап D1.2b). Регистры вне копии вендорского
+   API (_Inbox адресов 0x20/0x21 не содержит) — открытый вопрос D1; норматив
+   пересчёта (Docs/02 §5) от способа чтения не зависит. */
+#define BMI160_REG_TEMPERATURE_0 0x20u
+#define BMI160_REG_TEMPERATURE_1 0x21u
+
+/* Шаг округления temp_i8: половина 512 (1/512 °C -> целые °C), Docs/02 §5 */
+#define BMI160_TEMP_ROUND_HALF 256
+#define BMI160_TEMP_LSB_SCALE 512
+
 #define BMI160_CMD_ACC_NORMAL 0x11u /* Accel Normal Mode (Docs/02 §2) */
 
 /* PMU_STATUS (0x03): acc_pmu_status = биты [5:4], Normal == 01 (Docs/02 §2) */
@@ -376,6 +386,52 @@ bool drv_bmi160_flush_fifo_isr(void)
         return false;
     }
     bmi160_cs_high();
+
+    return true;
+}
+
+/* Последняя прочитанная температура, °C (Docs/02 §5, Docs/04 §3 temp_i8).
+   Старт — 23 °C: это значение шкалы при raw16 = 0 (Docs/02 §5), т.е. до
+   первого чтения заголовок блока получает величину в шкале, а не мусор. */
+volatile int8_t g_last_temp_i8 = BMI160_TEMP_OFFSET_C;
+
+/**
+ * Знаковое округление 16-битной температуры к ближайшему целому °C
+ * (Docs/02 §5, находка A32): целочисленное деление в C trunc-ится к нулю,
+ * поэтому «+256» для отрицательных значений не округляет, а смещает вверх —
+ * знак обрабатывается явно (+256 для raw16 >= 0, -256 для raw16 < 0,
+ * «round half away from 0»). Прежняя формула (23 + msb/2) давала
+ * систематическое смещение до +1.0 °C на всех температурах ниже 23 °C.
+ */
+static int8_t bmi160_temp_convert(int16_t raw16)
+{
+    int16_t r = (raw16 >= 0) ? (int16_t)(raw16 + BMI160_TEMP_ROUND_HALF)
+                             : (int16_t)(raw16 - BMI160_TEMP_ROUND_HALF);
+
+    return (int8_t)((int16_t)(r / BMI160_TEMP_LSB_SCALE) + BMI160_TEMP_OFFSET_C);
+}
+
+bool drv_bmi160_read_temp_i8_isr(void)
+{
+    uint8_t t0 = 0u;
+    uint8_t t1 = 0u;
+
+    /* Docs/02 §5 (D1.2b): один цикл CS = 0, автоинкремент 0x20 -> 0x21
+       (Docs/02 §1: автоинкремент включён всегда, кроме окна 0x24); все три
+       байта — bounded poll прямыми регистрами (bmi160_xfer_bounded), без
+       HAL_SPI_*, без tick-зависимости, без float. Вызывающий обязан быть в
+       тихом окне производителя (g_dma_busy == false, CS = 1): иначе ISR
+       сделает Quiesce и опустит CS посреди транзакции (Docs/02 §5). */
+    bmi160_cs_low();
+    if (!bmi160_xfer_bounded(BMI160_ADDR_READ | BMI160_REG_TEMPERATURE_0, NULL) ||
+        !bmi160_xfer_bounded(0xFFu, &t0) ||
+        !bmi160_xfer_bounded(0xFFu, &t1)) {
+        bmi160_cs_high();
+        return false; /* SPI1 не ответила: прежние g_last_temp_i8 сохранены */
+    }
+    bmi160_cs_high();
+
+    g_last_temp_i8 = bmi160_temp_convert((int16_t)(((uint16_t)t1 << 8) | (uint16_t)t0));
 
     return true;
 }

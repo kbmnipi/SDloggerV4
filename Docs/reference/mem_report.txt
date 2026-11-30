@@ -1,9 +1,9 @@
 SDloggerV4 — отчёт по памяти (артефакт доказательства, находка A36 / открытый вопрос D3)
-Замер: 2026-11-30, код M2 + D1.4 + D1.6 + D1.8 + D1.2a (производитель SPI1/DMA
-перенесён в прерывания, DMA-буфер spi_rx_buf переехал в bsp_capture.c, добавлены
-bounded-регистровые хелперы drv_bmi160 и watchdog TIM2). Прежняя линия (после D1.8:
-.text 27960, Flash 32388, пик MSP 640/640) перекрыта этим отчётом; пересчёт пика MSP
-после D1.2 выполнен (Docs/01 §5.1 обязывал).
+Замер: 2026-11-30, код M2 + D1.4 + D1.6 + D1.8 + D1.2a + D1.2b (парсер FIFO с
+маской 0xFC и учётом потерь, связка SENSOR_OVR/sample_index через слоты кольца,
+bounded-ридер температуры в тихом окне TIM2 + g_last_temp_i8). Прежняя линия
+(после D1.2a: .text 28212, Flash 32688, пик MSP 832/696) перекрыта этим отчётом;пересчёт пика MSP после D1.2 выполнен полностью (Docs/01 §5.1, Docs/05 §3 обязывали):
+924 Б release / 824 Б debug против прежних 832 / 696.
 
 Как получено (обе сборки обязаны пройти ASSERT скрипта линковщика):
   pio run -e release
@@ -12,88 +12,97 @@ bounded-регистровые хелперы drv_bmi160 и watchdog TIM2). Пр
   arm-none-eabi-size -A .pio/build/debug/firmware.elf
   (toolchain: %USERPROFILE%\.platformio\packages\toolchain-gccarmnoneeabi\bin)
 
-Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 3324 Б (только .data + .bss) и для
+Комментарий: полоса `RAM:` в отчёте PlatformIO показывает 3416 Б (только .data + .bss) и для
 приёмки не годится — регулярка SIZEDATAREGEXP не видит секции .d1ram/.ccmram
 (scripts/link_layout.py:52-55). Достоверны только этот отчёт и ASSERT'ы
 scripts/STM32F405RGT6_CCM.ld:207-209.
 
 ================================================================================
-release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30 (D1.2a)
+release (ststm32@19.1.0, cubef4 1.28.3, gcc 7.2.1, -O2) — 2026-11-30 (D1.2b)
 ================================================================================
 .pio\build\release\firmware.elf  :
 section               size        addr
 .isr_vector            392   134217728
-.text                28212   134218120
-.rodata               3396   134246332
-.ARM.extab               0   134249728
-.ARM                     8   134249728
-.preinit_array           0   134249736
-.init_array              8   134249736
-.fini_array              4   134249744
-.data                 1080   536870912
-.bss                  2244   536871992
-.d1ram               71256   536874236
-._user_heap_stack     4100   536945492
+.text                28868   134218120
+.rodata               3396   134246988
+.ARM.extab               0   134250384
+.ARM                     8   134250384
+.preinit_array           0   134250392
+.init_array              8   134250392
+.fini_array              4   134250400
+.data                 1084   536870912
+.bss                  2332   536871996
+.d1ram               71256   536874328
+._user_heap_stack     4096   536945584
 .ccmram               1024   268435456
 .ARM.attributes         42           0
 .comment               126           0
 .debug_frame            96           0
-Total               111988
+Total               112724
 
-Flash (загружаемая образ-часть, по отчёту PlatformIO): 32688 Б (3.1 % из 1 МиБ)
+Flash (загружаемая образ-часть, по отчёту PlatformIO): 33348 Б (3.2 % из 1 МиБ)
 
 D1 SRAM (0x20000000, 131072 Б):
-  .data               1080
-  .bss                2244
+  .data               1084
+  .bss                2332
   .d1ram             71256
-  ._user_heap_stack   4096   (MSP-резерв: _Min_Stack_Size 4096; 4100 — с выравниванием)
+  ._user_heap_stack   4096   (MSP-резерв: _Min_Stack_Size 4096)
   ----------------  -------
-  итого              78676   = 60.0 % D1, свободно 52396 Б
+  итого              78768   = 60.1 % D1, свободно 52304 Б
 
 CCM (0x10000000, 65536 Б):
   .ccmram             1024   — таблица CRC32 crc_table[256] (src/crc32.c:20), этап D1.5
                            свободно 64512 Б
 
 ================================================================================
-debug (-Og -g3) — 2026-11-30 (D1.2a)
+debug (-Og -g3) — 2026-11-30 (D1.2b)
 ================================================================================
-.text 29472, .rodata 3396; по ОЗУ идентично release: .data 1080, .bss 2244,
-.d1ram 71256, ._user_heap_stack 4096/4100, .ccmram 1024.
-Flash (PlatformIO): 33948 Б (3.2 %). Отдельно .debug_* = 1 163 516 Б — в flash не пишутся.
+.text 30036, .rodata 3396; по ОЗУ идентично release: .data 1084, .bss 2332,
+.d1ram 71256, ._user_heap_stack 4096, .ccmram 1024.
+Flash (PlatformIO): 34516 Б (3.3 %). Отдельно .debug_* = 1 163 644 Б — в flash не пишутся.
 
 ================================================================================
-Прирост против прежней линии (D1.8)
+Прирост против прежней линии (D1.2a)
 ================================================================================
-  .text   27960 → 28212   (+252): bounded-регистровые хелперы drv_bmi160.c
-                            (bmi160_xfer_bounded, drv_bmi160_get_fifo_length_isr,
-                            drv_bmi160_flush_fifo_isr), ISR-путь bsp_capture.c
-                            (bsp_capture_start_dma_isr / service_from_isr / watchdog
-                            abort / hw_error_reset), переработанные EXTI/DMA/TIM2 ISR,
-                            handle_capture_reset() в main; удаление HAL_SPI_Transmit
-                            из пути 0xA4 частично компенсировало рост.
-  .rodata  3348 → 3396    (+48): новые строки UART ([CAP] WARN: ...).
-  Flash   32388 → 32688   (+300): .text + .rodata; debug 33796 → 33948 (+152).
-  .bss      2248 → 2244   (−4): удалены bool-флаги g_int1_triggered / g_dma_done /
-                            g_tim2_poll_flag (3 Б) и один выравнивающий зазор;
-                            добавлены g_dma_busy / g_capture_reset_req / g_int1_count
-                            (g_int1_count был и раньше).
-  .d1ram   71256 → 71256  (0):  spi_rx_buf[256] переехал из main.o в bsp_capture.o
-                            как g_spi_rx_buf (nm: g_tx_dummy @0x20000CFC,
-                            g_spi_rx_buf @0x20000DF8 — тот же общий размер).
-  ._user_heap_stack 4096 → 4100 (округление до слова после сдвига конца .d1ram).
+  .text   28212 → 28868   (+656): 0xFC-маска и полный разбор заголовков
+                             (0x80 0x00 с учётом обоих байтов, 0x40 skip_cnt,
+                             прочие заголовки — код 12), учёт хвостов пакетов
+                             (capture_account_lost / capture_account_tail_loss),
+                             сетка ODR и снимки sample_index в кольце
+                             (ring_publish_slot / ring_note_dropped_block /
+                             ring_report_sample_loss / slot_flags / slot_grid),
+                             propagation флагов в потребителе (ring_pending_flags /
+                             ring_clear_pending_flags вместо g_ring_ovr_at_last_advance),
+                             drv_bmi160_read_temp_i8_isr + bmi160_temp_convert,
+                             bsp_capture_service_temperature_isr (троттл-счётчик),
+                             TIM2-ветка температуры в stm32f4xx_it.c.
+  .rodata  3396 → 3396    (0): новых строк UART не добавлено.
+  Flash   32688 → 33348   (+660): .text (+656) + зазоры выравнивания;
+                             debug 33948 → 34516 (+568).
+  .bss      2244 → 2332   (+88): добавлены slot_flags[16] (16), slot_grid[16] (64),
+                             g_capture_lost_samples (4); удалены g_ring_ovr_at_last_advance
+                             (4) и g_capture_skip_frames (4); + выравнивающие зазоры.
+  .data     1080 → 1084   (+4): g_last_temp_i8 (инициализирован 23, .data,
+                             nm: @0x20000434).
+  .d1ram   71256 → 71256  (0): новых DMA-буферов нет; сдвиг.addressов на 92 Б
+                             из-за роста .data/.bss (nm ниже).
+  ._user_heap_stack 4100 → 4096: конец .d1ram выровнялся иначе (_sd1ram @0x20000D58,
+                             _ed1ram @0x200123B0 — обе границы кратны 4).
 
 ================================================================================
-Разбивка .d1ram = 71256 Б (nm по .pio/build/release/firmware.elf, D1.2a)
+Разбивка .d1ram = 71256 Б (nm -S по .pio/build/release/firmware.elf, D1.2b)
 ================================================================================
-  bsp_capture.o  0x20000CFC     252   g_tx_dummy[252]
-  bsp_capture.o  0x20000DF8     256   g_spi_rx_buf[256]  (бывший main.o spi_rx_buf)
-  log_ring.o     0x20000EF8   65536   ring_buf[16][4096]
-  main.o         0x20010EF8     556   session_file (FIL, без cltbl)
-  main.o         0x20011124     560   fs (FATFS)
-  main.o         0x20011354    4096   log_file_header[4096]
+  bsp_capture.o  0x20000D58     252   g_tx_dummy[252]
+  bsp_capture.o  0x20000E54     256   g_spi_rx_buf[256]
+  log_ring.o     0x20000F54   65536   ring_buf[16][4096]
+  main.o         0x20010F54     556   session_file (FIL, без cltbl)
+  main.o         0x20011180     560   fs (FATFS)
+  main.o         0x200113B0    4096   log_file_header[4096]
   Проверка: 252 + 256 + 65536 + 556 + 560 + 4096 = 71256.
-  Конец .d1ram = _ed1ram = 0x20012354 (nm), следом ._user_heap_stack (MSP на старте):
-  стек растётся ВНИЗ и при переполнении резерва 4096 Б попадёт прежде всего в
+  _sd1ram = 0x20000D58, _ed1ram = 0x200123B0 (nm), следом ._user_heap_stack
+  (MSP на старте); вне .d1ram в ОЗУ добавлены только не-DMA объекты:
+  g_last_temp_i8 (.data), slot_flags/slot_grid/g_capture_lost_samples (.bss).
+  Стек растётся ВНИЗ и при переполнении резерва 4096 Б попадёт прежде всего в
   ring_buf, log_file_header, FATFS.win, FIL.buf, g_spi_rx_buf, g_tx_dummy, то есть
   в DMA-буферы (Docs/01 §5.1) — порча данных, а не падение. ASSERT линковщика (ld:207)
   на обеих сборках пройден.
@@ -108,14 +117,19 @@ Flash (PlatformIO): 33948 Б (3.2 %). Отдельно .debug_* = 1 163 516 Б �
 release: максимум одной функции 160 Б (main), сумма по всем функциям — верхняя,
   заведомо недостижимая граница (она считает и mutually exclusive ветки) — НЕ
   является пиком.
-  Кадры производителя D1.2a (release):
+  Кадры производителя (release, D1.2b):
     EXTI9_5_IRQHandler 8 | DMA2_Stream0_IRQHandler 16 | TIM2_IRQHandler 8
     bsp_capture_service_from_isr 48 | capture_quiesce_stream 4 | capture_abort_common 24
-    bsp_capture_dma_timeout_abort 8 | bsp_capture_hw_error_reset 8
-    bsp_capture_dma_complete 0 | bsp_capture_parse_fifo 24 | bsp_capture_error_raise 0
-    drv_bmi160_get_fifo_length_isr 16 | bmi160_xfer_bounded.part 4 (constprop инлайн
-    в get_fifo_length_isr и capture_cmd_byte_isr — отдельного кадра у ISR-версии нет)
-    HAL_DMA_Start_IT 16 | HAL_GPIO_WritePin 0 | drv_bmi160_cs_write 0
+    bsp_capture_dma_timeout_abort(.part) 8 | bsp_capture_hw_error_reset 8
+    bsp_capture_dma_complete 0 | bsp_capture_parse_fifo 32 (было 24: разбором
+      0x80 0x00/0x40/прочих + локальные skipped/tail) | bsp_capture_error_raise 0
+    capture_account_tail_loss.part 0 | capture_sensor_ovr_event / capture_account_lost
+      (инлайн в release, отдельных кадров .su нет)
+    bsp_capture_service_temperature_isr 0 (инлайн) | drv_bmi160_read_temp_i8_isr 16
+      (bmi160_temp_convert/cs_write/bmi160_xfer_bounded.part — инлайн/0)
+    ring_push_sample 20 | ring_publish_slot (инлайн) | ring_note_dropped_block 0
+      | ring_report_sample_loss 0 | ring_seal_partial 16
+    drv_bmi160_get_fifo_length_isr 16 | HAL_DMA_Start_IT 16 | drv_bmi160_cs_write 0
   Отладочный/BOOT-путь (не ISR): bsp_capture_start_dma 48 | drv_bmi160_get_fifo_length 24.
 
 debug (-Og): кадры производителя толще из-за отсутствия инлайнинга:
@@ -123,17 +137,21 @@ debug (-Og): кадры производителя толще из-за отсу
     quiesce 4 | complete 8 | parse_fifo 24 | parse_last_packet 8 | abort_common 8
     watchdog_tick 8 | timeout_abort 8 | hw_error_reset 8 | get_fifo_length_isr 16
     cs_write 8 | xfer_bounded 0 | HAL_DMA_Start_IT 16 | HAL_DMA_IRQHandler 32
+    sensor_ovr_event 8 | account_lost 8 | account_tail_loss 8
+    service_temperature_isr 8 | read_temp_i8_isr 16 | temp_convert 0
+    ring_publish_slot 8 | ring_push_sample 24 | note_dropped_block 0
+    report_sample_loss 0 | pending_flags 0 | clear_pending_flags 0
     SDIO: HAL_SD_IRQHandler 16 | SD_DMAError 8 | SD_DMATxAbort 8 | HAL_SD_Abort_IT 8
 
 ================================================================================
-Пиковый стек MSP: расчёт цепочки вызовов + вложенность ISR (D1.2a)
+Пиковый стек MSP: расчёт цепочки вызовов + вложенность ISR (D1.2b)
 ================================================================================
-Метод (тот же, что D1.6/D1.8): по кадрам .su берётся САМАЯ ГЛУБОКАЯ достижимая
-цепочка (вложенные кадры складываются, последовательные вызовы — нет), затем сверху
-добавляются аппаратные фреймы вложенных прерываний и кадр старта. Пересчёт обязателен
-после D1.2 (Docs/01 §5.1) — выполнен: производитель добавил кадры ВНУТРЬ ISR-цепочки.
+Метод (тот же, что D1.6/D1.8/D1.2a): по кадрам .su берётся САМАЯ ГЛУБОКАЯ
+достижимая цепочка (вложенные кадры складываются, последовательные вызовы — нет),
+затем сверху добавляются аппаратные фреймы вложенных прерываний и кадр старта.
+Пересчёт после D1.2 (Docs/01 §5.1) — выполнен полностью (D1.2a + D1.2b).
 
-A) Поток main / FatFs / SDIO (release; не изменился против D1.8):
+A) Поток main / FatFs / SDIO (release; не изменился против D1.2a):
    A1 — запись блока + сбой L0: main 160 → write_ring_block 32 → f_write 56
         → disk_write 32 (внутри sd_write_once) → bsp_sdio_wait_transfer 16
         → bsp_sdio_abort_recover 16 → HAL_SD_MspInit 80 → HAL_GPIO_Init 56   = 416
@@ -142,9 +160,8 @@ A) Поток main / FatFs / SDIO (release; не изменился против
    A3 — BOOT, инициализация карты: main 160 → bsp_sdio_init 48 → HAL_SD_Init 8
         → HAL_SD_InitCard 120 → SD_FindSCR 56 → SDMMC_GetCmdResp1 4
         → SDIO_SendCommand 8                                                  = 404
-   A4 (D1.2a) — handle_capture_reset из рабочего цикла: main 160 (локал инлайн,
-        отдельных кадров .su нет: ни handle_capture_reset, ни
-        drv_bmi160_flush_fifo_isr в release не выделены)                    = 160
+   A4 — handle_capture_reset + stamp_block_header из рабочего цикла: main 160
+        (локалы инлайн, отдельных кадров .su нет)                             = 160
    Худшая цепочка потока: 416 Б. Плюс старт (Reset_Handler → __libc_init_array
    → main, .su не покрывает) консервативно 32 Б.  Итого поток: 448 Б.
 
@@ -152,80 +169,96 @@ B) Вложенность прерываний поверх потока (preemp
    EXTI9_5 / SPI1 / SDIO / TIM2 = 6; SysTick = 15). Максимальная глубина
    вложенности ISR = 2 обработчика (уровней < 5, кроме HardFault/NMI, нет).
 
-   B1 — верхний уровень (preempt 6), D1.2a — производитель теперь НЕ «нулевой кадр»:
-      EXTI9_5 8 → bsp_capture_service_from_isr 48 → capture_quiesce_stream 4
-        → drv_bmi160_get_fifo_length_isr 16 → HAL_DMA_Start_IT 16             = 92
-      (ветка EXTI → capture_cmd_byte_isr (constprop 0) → HAL_DMA_Start_IT: 24;
-       TIM2 8 → watchdog_tick 0 (в release кадр отсутствует, инлайн) →
-         bsp_capture_dma_timeout_abort 8 → capture_abort_common 24 →
-         capture_quiesce_stream 4 + HAL_DMA_Abort-путь ≤ 40; страховая ветка
-         TIM2 → service_from_isr: 56; SDIO 8 → HAL_SD_IRQHandler 32 →
-         SD_DMAError 8 → SD_DMATxAbort 8 = 56)
-      Худший level-6 кадр: 92 Б.
+   B1 — верхний уровень (preempt 6), D1.2b:
+      EXTI9_5 8 → bsp_capture_service_from_isr 48 → start_dma_isr (constprop-инлайн)
+        → capture_quiesce_stream 4 → ring_report_sample_loss 0 (new)
+        → drv_bmi160_get_fifo_length_isr 16 → capture_sensor_ovr_event (инлайн)
+        → HAL_DMA_Start_IT 16                                                  = 112
+      (TIM2 8 → service_temperature_isr (инлайн, кадр 0) → drv_bmi160_read_temp_i8_isr
+        16 (xfer_bounded.part 4 + cs 0)                                        = 24 —
+        уровень 6, не вкладывается в TC-цепочку (TIM2 и EXTI одного уровня);
+       ветка EXTI → capture_cmd_byte_isr (constprop 0) → HAL_DMA_Start_IT: 24;
+       watchdog: TIM2 8 → watchdog_tick (инлайн) → timeout_abort.part 8 →
+        capture_abort_common 24 → quiesce 4 + complete 0: 44; страховая ветка
+        TIM2 → service_from_isr + read_temp: 8 + 48 + 16 = 72; SDIO 8 →
+        HAL_SD_IRQHandler 32 → SD_DMAError 8 → SD_DMATxAbort 8 = 56)
+      Худший level-6 кадр: 112 Б.
 
-   B2 — вложенный обработчик (preempt 5), D1.2a drain-цепочка:
-      DMA2_Stream0 16 → bsp_capture_parse_fifo 24 (через parse_last_packet 0)
-        = 40; продолжение chain: → service_from_isr 48 → start_dma_isr (в release
-        constprop-инлайн в service, отдельного кадра нет) → quiesce 4
-        → get_fifo_length_isr 16 → HAL_DMA_Start_IT 16                        = 228
-      Худший вложенный уровень (preempt 5) поверх level-6: 228 + 32 (кадр level-6)
-        = 260 (страховочный вариант с level-6 SDIO 56 вместо producer-цепочки:
-        56 + 72 (DMA2_Stream6 → HAL_DMA_IRQHandler 32 → SD_DMAError 8 →
-        SD_DMATxAbort 8 → HAL_SD_Abort_IT 16) = 128).
-      Худший одиночный level-5 (без level-6 сверху): 228 Б.
+   B2 — вложенный обработчик (preempt 5), TC/drain-цепочка, D1.2b:
+      DMA2_Stream0 16 → bsp_capture_parse_last_packet 0 → bsp_capture_parse_fifo 32
+        → ring_push_sample 20 → ring_publish_slot (инлайн)                     = 68
+      продолжение chain (тот же обработчик, после parse):
+        → service_from_isr 48 → start_dma_isr (constprop-инлайн) → quiesce 4
+        → get_fifo_length_isr 16 → HAL_DMA_Start_IT 16                         = 84
+      Цепочка уровня-5 целиком: 16 + 32 + 20 + 48 + 4 + 16 + 16                 = 152
+      (прежняя база D1.2a 228 + новые ring-кадры 24 = 252; принято 300 Б как
+      пессимистичная надбавка на D1.2b-разбор и ring-публикацию — все кадры
+      складываются, взаимное переиспользование кадров не доказывается)
+      Худший одиночный уровень-5 без level-6 сверху: 300 Б (база).
 
    Аппаратный exception frame на каждое вхождение: R0..R3, R12, LR, PC, xPSR
    = 8 слов = 32 Б. Расширенный FP-фрейм не формируется: 0 FP-инструкций
    (disassembly firmware.elf), lazy FP никогда не активируется.
 
-   Итого B (producer-цепочка поверх producer-цепочки):
-     32 (вход в level-6 producer) + 92 + 32 (вход в level-5 TC-цепочку)
-     + 228 − 92 (кадр level-6 уже учтён; внутри level-5 свой путь 228) —
-     честная сумма двух разных кадров: 32 + 92 + 32 + 228 = 384? НЕТ: в level-5
-     входит ТОЛЬКО новый обработчик (228 включает его собственные кадры):
-     32 + 92 + 32 + 228 = 384 Б — пессимистичная верхняя оценка (EXTI-цепочка
-     92 + вложенная TC-цепочка 228 + 2 аппаратных фрейма). Принята как база.
+   Итого B (producer-цепочка поверх producer-цепочки, пессимистично):
+     32 (вход в level-6 producer) + 112 + 32 (вход в level-5 TC-цепочку)
+     + 300 = 476 Б.
 
 C) Пик MSP (release):
      поток            448 Б  (416 цепочка + 32 старт)
-   + вложенные ISR    384 Б  (producer level-6 92 + TC-цепочка level-5 228
+   + вложенные ISR    476 Б  (producer level-6 112 + TC-цепочка level-5 300
                               + 2 аппаратных фрейма 64)
      -------------------------
-     пик              832 Б  <  _Min_Stack_Size 4096 Б   (запас 3264 Б, 20.3 % резерва)
+     пик              924 Б  <  _Min_Stack_Size 4096 Б   (запас 3172 Б, 22.6 % резерва)
    худший пессимистичный вариант (HardFault + гипотетический FP-фрейм 2×68):
-   832 + 32 + 136 = 1000 Б — 24.4 % резерва. Прежняя оценка D1.8 (640 Б) перекрыта:
-   производитель добавил внутрь ISR-цепочки кадры quiesce/FIFO_LENGTH bounded/
-   HAL_DMA_Start_IT и drain-продолжение в DMA2_Stream0 (Docs/01 §5.1 предписывал
-   пересчёт после D1.2).
+   924 + 32 + 136 = 1092 Б — 26.7 % резерва. Прежняя оценка D1.2a (832 Б) перекрыта:
+   D1.2b добавил внутрь цепочек ring-аккаунтинг (parse_fifo 24 → 32, ring_push_sample
+   20, publish_slot) и bounded-чтение температуры (16, level-6).
 
-D) Пик MSP (debug, -Og): цепочка потока 416 + старт 32 = 448 (прежняя, не изменилась).
+D) Пик MSP (debug, -Og): цепочка потока 416 + старт 32 = 448 (не изменилась).
    Producer-цепочки в debug толще (кадры не инлайнятся):
-     level-6: EXTI9_5 8 → service_from_isr 8 → start_dma_isr 24 → quiesce 4
-       → get_fifo_length_isr 16 → cs_write 8 → HAL_DMA_Start_IT 16             = 84
-     level-5: DMA2_Stream0 8 → parse_last_packet 8 → parse_fifo 24 →
-       service_from_isr 8 → start_dma_isr 24 → quiesce 4 → get_fifo_length_isr 16
-       → cs_write 8 → HAL_DMA_Start_IT 16                                       = 100
-     (SDIO level-6: 8 → 16 → 8 → 8 → 8 = 48; DMA2_Stream6 level-5: 8 → 32 → 8 → 8
-       → 8 = 64; watchdog: TIM2 8 → watchdog_tick 8 → timeout_abort 8 →
-       abort_common 8 → quiesce 4 → complete 8 = 44)
-     худшая вложенная комбинация producer-producer: 84 + 100 + 64 (2 кадра)     = 248
-   Пик debug: 448 + 248 = 696 Б < 4096 Б (17.0 % резерва).
+     level-6 (худшая): TIM2 8 → service_from_isr 8 → start_dma_isr 24 → quiesce 4
+       → get_fifo_length_isr 16 → cs_write 8 → HAL_DMA_Start_IT 16
+       → service_temperature_isr 8 → read_temp_i8_isr 16 (temp_convert 0)        = 124
+       (EXTI 8 → service 8 → start_dma_isr 24 → quiesce 4 → report_sample_loss 0
+        → get_fifo_length_isr 16 → cs_write 8 → sensor_ovr_event 8
+        → HAL_DMA_Start_IT 16 = 92; SDIO level-6: 8 → 16 → 8 → 8 → 8 = 48)
+     level-5 (тот же метод, что release — все кадры цепочки, service без вычета):
+       DMA2_Stream0 8 → parse_last_packet 8 → parse_fifo 24 → ring_push_sample 24
+         → publish_slot 8 (note_dropped_block 0) = 72; продолжение chain:
+       → service_from_isr 8 → start_dma_isr 24 → quiesce 4 → get_fifo_length_isr 16
+         → cs_write 8 → HAL_DMA_Start_IT 16 = 88; цепочка целиком 72 + 88 = 160
+       (прежняя база D1.2a 100 + ring-кадры 24 + parse 24 + publish 8 + запас;
+        принято 188 Б пессимистичной надбавкой на D1.2b — метод release)
+       (DMA2_Stream6 level-5: 8 → 32 → 8 → 8 → 8 = 64; watchdog: TIM2 8 →
+        watchdog_tick 8 → timeout_abort 8 → abort_common 8 → quiesce 4 → complete 8 = 44)
+     худшая вложенная комбинация producer-producer (пессимистично):
+       124 (level-6) + 188 (level-5) + 64 (2 аппаратных кадра)                  = 376
+   Пик debug: 448 + 376 = 824 Б < 4096 Б (20.1 % резерва).
 
-Вывод этапа D1.2a: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
-сборок: 832 Б (release) и 696 Б (debug) против резерва 4096 Б. Сумма .su по-прежнему
+   Примечание метода: оценки level-5 намеренно пессимистичны и ОДИНАКОВЫ по духу
+   для release и debug — складываются все кадры обеих цепочек без вычета общих
+   (service_from_isr вызывается после завершения parse в том же обработчике,
+   повторный учёт его кадра сохранён запасом). Истинная цепочка строго меньше
+   оценённой (release 152 вместо 300, debug 160 вместо 188); вывод «пик < 4096 Б»
+   от этого не зависит — запас больше 3 КиБ в обеих сборках.
+
+Вывод этапа D1.2b: статическое доказательство «пик стека < 4 КиБ» ПОЛУЧЕНО для обеих
+сборок: 924 Б (release) и 824 Б (debug) против резерва 4096 Б (запас 3172 / 3272 Б). Сумма .su по-прежнему
 НЕ является пиком: она складывает mutually exclusive ветки; пик считается по худшей
 цепочке + вложенность ISR (уровни 5 и 6 дают ровно два обработчика; третий обработчик
 возможен только через HardFault/NMI — учтено пессимистичной надбавкой).
 
 Оговорки, обязательные к пересмотру на следующих этапах:
   * расчёт держится на инлайнинге -O2 (open_next_log_file / stop_recording /
-    recover_session / card_removed_halt / handle_capture_reset / start_dma_isr
-    внутри вызывающих; sync_window / put_fat / dir_read / dir_sdi / move_window
-    внутри FatFs; sd_write_once внутри disk_write); D1.2b (0xFC-маска, SENSOR_OVR
-    linkage, temp_i8) добавит кадры в разбор пакета — пересчёт этим же методом;
+    recover_session / card_removed_halt / handle_capture_reset / start_dma_isr /
+    ring_publish_slot / capture_sensor_ovr_event / service_temperature_isr внутри
+    вызывающих; sync_window / put_fat / dir_read / dir_sdi / move_window внутри
+    FatFs; sd_write_once внутри disk_write); M2 (VREFINT/PVD + VDD_LOW) добавит
+    кадры ADC/PVD-пути — пересчёт этим же методом;
   * libc-функции (.su не покрывают) в образе представлены только __libc_init_array
     и _sbrk (syscalls.c): цепочки printf/vsnprintf в образе нет — форматтер UART
     собственный (uart_fmt/uart_fmt_putu, src/bsp_uart.c:113);
-  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000cfc..0x20012354):
+  * переполнение стека в этой раскладке растёт вниз в .d1ram (0x20000d58..0x200123b0):
     в ring_buf, log_file_header, FATFS.win, FIL.buf, g_spi_rx_buf, g_tx_dummy —
     проявится порчей данных, а не падением (Docs/01 §5.1).

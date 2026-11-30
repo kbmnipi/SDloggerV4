@@ -174,6 +174,19 @@ void bsp_capture_hw_error_reset(void);
 void bsp_capture_reset_resume(void);
 
 /**
+ * Чтение температуры датчика в тихом окне производителя (Docs/02 §5
+ * «предпочтительный вариант», этап D1.2b). Вызывать ТОЛЬКО из TIM2_IRQHandler
+ * при g_dma_busy == false: тот же гарантированно тихий кадр (потоки
+ * остановлены TC-цепочкой, RXDMAEN/TXDMAEN сброшены, CS = 1). Троттл —
+ * счётчик тиков TIM2, не чаще одного чтения на DRV_BMI160_TEMP_PERIOD_MS
+ * (500 мс >= 425 мс блока). Результат — g_last_temp_i8 (drv_bmi160.h),
+ * потребитель кладёт его в temp_i8 заголовка блока (Docs/04 §3).
+ * Прямые регистры SPI1 (bounded poll), ни HAL_GetTick(), ни HAL_Delay(),
+ * ни HAL_SPI_*, ни float.
+ */
+void bsp_capture_service_temperature_isr(void);
+
+/**
  * Завершение приёма: вызывается из DMA2_Stream0_IRQHandler после снятия
  * флагов потока. Гасит DMA-запросы SPI1 и поднимает CS (конец транзакции
  * BMI160 определяется по фронту CS = 1).
@@ -181,15 +194,21 @@ void bsp_capture_reset_resume(void);
 void bsp_capture_dma_complete(void);
 
 /**
- * Разбор принятого пакета FIFO_DATA (Docs/02 §4, заголовки BMI160):
+ * Разбор принятого пакета FIFO_DATA (Docs/02 §4, заголовки BMI160).
+ * Заголовок сравнивается ПОСЛЕ маски & 0xFC (BMI160_FIFO_TAG_INTR_MASK,
+ * находка A12, этап D1.2b): младшие 2 бита вендорского тега не значимы.
  *   0x84 Regular Accel Frame : 1 + 6 байт {XL,XH,YL,YH,ZL,ZH} -> ring_push_sample
- *   0x80 Empty / Overread    : конец валидных данных — выход из цикла
- *   0x40 Skip Frame          : 2 байта, потеря сэмплов (счётчик skip-фреймов)
+ *   0x80 0x00 Empty/Overread : маркер пустого FIFO — ОБА байта учтены как часть
+ *                              маркера; разбор остановлен, хвост пакета засчитан
+ *                              в потерянные сэмплы и поднят SENSOR_OVR
+ *   0x40 Skip Frame          : 2 байта, skip_cnt пропущенных сэмплов -> сетка
+ *                              ODR + ТОТ ЖЕ аккумулятор/флаг SENSOR_OVR (B6)
  *   0x44 Sensortime Frame    : 4 байта, игнорируем
  *   0x48 FIFO Config Change  : 2 байта, игнорируем
- *   любой другой заголовок   : сбой SPI / потеря синхронизации — выход
- * За предел принятой длины чтение не выходит: неполный фрейм в конце пакета
- * отбрасывается.
+ *   любой другой заголовок   : код 12, разбор остановлен, хвост засчитан
+ * Неполный кадр в конце пакета — байты уже вычитаны из FIFO датчика и
+ * потеряны: хвост ЗАСЧИТАН (bsp_capture_lost_sample_count()), молча
+ * бросать пакет запрещено.
  */
 void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len);
 
@@ -226,8 +245,18 @@ DMA_HandleTypeDef *bsp_capture_tx_dma_handle(void);
  */
 uint8_t *bsp_capture_spi_buffer(void);
 
-/** Число Skip-фреймов (SENSOR_OVR для заголовка блока, Docs/04 §3). */
-uint32_t bsp_capture_skip_frame_count(void);
+/**
+ * Учёт потерянных сэмплов сетки ODR со стороны захвата (Docs/04 §3, D1.2b):
+ * skip-кадры 0x40 + засчитанные хвосты пакетов (0x80 0x00, неизвестный
+ * заголовок, неполный кадр). Сброшенные кольцом блоки (680 за блок) сюда
+ * НЕ входят — их считает кольцо (ring_overflow_count()). Наружу — для
+ * UART-отчёта; в кольцевую сетку каждый случай уходит немедленно через
+ * ring_report_sample_loss() (следующий опубликованный блок получит
+ * sample_index с видимым скачком).
+ * (Прежний bsp_capture_skip_frame_count() УДАЛЁН на D1.2b, находка B6:
+ * отдельного счётчика skip-фреймов больше нет.)
+ */
+uint32_t bsp_capture_lost_sample_count(void);
 
 /** Число сбоев инициализации/запуска вычитки (запрет тихих отказов). */
 uint32_t bsp_capture_error_count(void);
@@ -248,6 +277,9 @@ uint32_t bsp_capture_error_count(void);
  *   10 — bsp_capture_parse_fifo: неверные аргументы
  *   11 — транзакция зависла: TIM2-watchdog (D1.2a, находка B3) ->
  *        abort + g_capture_reset_req -> CMD (0x7E) = 0xB0 в main
+ *   12 — разбор пакета встретил заголовок вне списка 0x84/0x80/0x40/0x44/0x48
+ *        (D1.2b): вероятный сбой SPI / потеря синхронизации кадров; хвост
+ *        пакета засчитан в bsp_capture_lost_sample_count()
  */
 uint32_t bsp_capture_last_error(void);
 

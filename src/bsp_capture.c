@@ -23,10 +23,25 @@
  *   5. DMA2 Stream 3/CH3: массив dummy-байтов -> SPI1->DR (N байт) — тактовые импульсы.
  *   6. TC потока приёма (stm32f4xx_it.c) -> bsp_capture_dma_complete() -> CS = 1.
  *
- * Разбор принятых байтов (заголовки 0x84/0x80/0x40, кольцевой буфер) выполняется
+ * Разбор принятых байтов (заголовки 0x84/0x80/0x40/0x44/0x48 ПОСЛЕ маски
+ * & 0xFC — находка A12, кольцевой буфер) выполняется
  * В прерывании завершения приёма: DMA2_Stream0_IRQHandler -> 
  * bsp_capture_parse_last_packet() (Docs/05 §2 п.1). Только так пакет успевает
  * попасть в кольцо до того, как ISR-цепочка перезапустит DMA в тот же буфер.
+ *
+ * D1.2b (Docs/02 §4 «Разбор фреймов», Docs/04 §3/§3.1): каждый случай разбора
+ * учтён — skip-кадр 0x40 и fifo_bytes >= 1015 питают ОДИН аккумулятор
+ * SENSOR_OVR (находка B6) и выставляют бит 1 в ТЕКУЩИЙ набираемый слот кольца;
+ * потерянные сэмплы (0x40, засчитанные хвосты пакетов) продвигают сетку ODR
+ * кольца (ring_report_sample_loss) — sample_index заголовка получает видимый
+ * скачок lost >= 0 (Docs/04 §3, находка A19); потеря целого блока (680)
+ * учтена самим кольцом (ring_note_dropped_block).
+ *
+ * D1.2b (Docs/02 §5 «предпочтительный вариант»): температуру датчика читает
+ * сам производитель в тихом окне после завершения drain —
+ * bsp_capture_service_temperature_isr() из TIM2_IRQHandler при g_dma_busy==false,
+ * троттл не чаще одного чтения на CAPTURE_TEMP_TICKS (500 мс), bounded
+ * регистрами (drv_bmi160_read_temp_i8_isr), значение — g_last_temp_i8.
  *
  * Drain (Docs/02 §4 «Правило слива», находка A33): после TC приёма ISR сам
  * перечитывает FIFO_LENGTH и перезапускает вычитку, пока fifo_bytes >= 7,
@@ -99,12 +114,32 @@
 #define CAPTURE_TX_DMA_FLAGS                                                                                   \
     (DMA_FLAG_FEIF3_7 | DMA_FLAG_DMEIF3_7 | DMA_FLAG_TEIF3_7 | DMA_FLAG_HTIF3_7 | DMA_FLAG_TCIF3_7)
 
-/* Заголовки фреймов BMI160 в FIFO (Docs/02_bmi160_ref.md §4) */
+/* Заголовки фреймов BMI160 в FIFO (Docs/02_bmi160_ref.md §4).
+   Сравнение — ПОСЛЕ маски 0xFC (находка A12): Bosch маскирует тег кадровой
+   метки именно так (BMI160_FIFO_TAG_INTR_MASK = 0xFC, _Inbox/bmi160_defs.h:250;
+   применение — _Inbox/bmi160.c:6177); младшие 2 бита заголовка — флаги
+   прерываний и НЕ значимы для разбора. */
+#define BMI160_FIFO_TAG_INTR_MASK 0xFCu /* маска тега заголовка (Docs/02 §4 A12) */
 #define BMI160_FRAME_REGULAR_ACCEL 0x84u /* 1 + 6 байт {XL,XH,YL,YH,ZL,ZH} */
-#define BMI160_FRAME_EMPTY 0x80u         /* конец валидных данных в FIFO     */
-#define BMI160_FRAME_SKIP 0x40u          /* 1 + 1 байт счётчика пропусков    */
-#define BMI160_FRAME_SENSORTIME 0x44u    /* 4 байта, игнорируем              */
-#define BMI160_FRAME_FIFO_CONFIG 0x48u   /* 2 байта, игнорируем              */
+#define BMI160_FRAME_EMPTY 0x80u         /* маркер пустого FIFO 0x80 0x00 (Docs/02 §4) */
+#define BMI160_FRAME_SKIP 0x40u          /* 1 + 1 байт счётчика пропущенных сэмплов */
+#define BMI160_FRAME_SENSORTIME 0x44u    /* 1 + 3 байта, игнорируем */
+#define BMI160_FRAME_FIFO_CONFIG 0x48u   /* 1 + 1 байт, игнорируем */
+#define BMI160_FRAME_SKIP_DATA 1u        /* байт счётчика в skip-кадре */
+#define BMI160_FRAME_EMPTY_DATA 1u       /* байт 0x00 в маркере пустого FIFO */
+#define BMI160_FRAME_SENSORTIME_DATA 3u  /* байты sensor-time после заголовка */
+#define BMI160_FRAME_FIFO_CONFIG_DATA 1u /* байт после заголовка 0x48 */
+
+/* Дюйм-пакет lost-аккаунтинга (Docs/04 §3): недопустимо терять «по байту»,
+   сетка ODR считает СЭМПЛЫ. Один accel-фрейм = 7 байт; потерянные байты
+   пакета округляются ВВЕРХ до целых сэмплов (ceil), молча бросать пакет
+   запрещено (rules/03-discipline «No silent failures»). */
+#define CAPTURE_FRAME_TOTAL_BYTES 7u
+
+/* Температура датчика в тихом окне производителя (Docs/02 §5 «предпочтительный
+   вариант», этап D1.2b): не чаще одного раза на блок ≈ 425 мс (680 сэмплов
+   при 1600 Гц); счётчик тиков TIM2 (10 мс, Docs/01 §3). */
+#define CAPTURE_TEMP_TICKS (DRV_BMI160_TEMP_PERIOD_MS / 10u)
 
 static DMA_HandleTypeDef g_hdma_spi1_rx;
 static DMA_HandleTypeDef g_hdma_spi1_tx;
@@ -121,7 +156,19 @@ static uint8_t g_tx_dummy[BSP_CAPTURE_MAX_LEN] __attribute__((section(".d1ram"),
 static uint8_t g_spi_rx_buf[BSP_CAPTURE_BUF_SIZE] __attribute__((section(".d1ram"), aligned(4)));
 
 static volatile uint32_t g_capture_errors;
-static volatile uint32_t g_capture_skip_frames;
+
+/* Единый аккумулятор SENSOR_OVR (находка B6, этап D1.2b): один счётчик на оба
+   случая Docs/02 §4 — fifo_bytes >= 1015 (почти полный FIFO датчика) и
+   skip-кадр 0x40. Прежняя пара g_capture_skip_frames / g_capture_sensor_ovr
+   описывала одно и то же и никем не читалась — объединена
+   (bsp_capture_sensor_ovr_count() остаётся наружу). */
+static volatile uint32_t g_capture_sensor_ovr;
+
+/* Учёт ПОТЕРЯННЫХ сэмплов сетки ODR (Docs/04 §3, этап D1.2b): skip-кадры 0x40
+   и байты хвоста пакета, разобранные как потеря (0x80 0x00 / неизвестный
+   заголовок / неполный кадр). Наружу — bsp_capture_lost_sample_count();
+   одновременно каждый случай продвигает сетку кольца (ring_report_sample_loss). */
+static volatile uint32_t g_capture_lost_samples;
 
 /* Код последнего сбоя захвата (diagnosis, этап M1). Пишет capture_fail(),
    читает bsp_capture_last_error(). Счётчик g_capture_errors отвечает на
@@ -151,8 +198,11 @@ static volatile uint16_t g_capture_last_fifo_len;
    8  — HAL_DMA_Init() на потоках захвата не прошёл (этап init)
    9  — TC потока 0 без принятой транзакции (dest/len не установлены)
    10 — bsp_capture_parse_fifo: buf == NULL || len == 0
-   11 — (D1.2a) транзакция зависла: TIM2 watchdog CAPTURE_DMA_TIMEOUT_TICKS
-        тиков при g_dma_busy (находка B3) -> abort + g_capture_reset_req */
+    11 — (D1.2a) транзакция зависла: TIM2 watchdog CAPTURE_DMA_TIMEOUT_TICKS
+         тиков при g_dma_busy (находка B3) -> abort + g_capture_reset_req
+    12 — (D1.2b) разбор пакета встретил заголовок вне списка 0x84/0x80/0x40/
+         0x44/0x48: вероятный сбой SPI / потеря синхронизации кадров; хвост
+         пакета засчитан в g_capture_lost_samples (запрет молчаливых потерь) */
 #define CAPTURE_ERR_SPI_CMD_TX 1u
 #define CAPTURE_ERR_DMA_START 2u
 #define CAPTURE_ERR_DMA_HW 3u
@@ -164,11 +214,7 @@ static volatile uint16_t g_capture_last_fifo_len;
 #define CAPTURE_ERR_TC_NO_TXN 9u
 #define CAPTURE_ERR_PARSE_ARGS 10u
 #define CAPTURE_ERR_DMA_TIMEOUT 11u
-
-/* SENSOR_OVR: FIFO датчика >= 1015 байт (Docs/02 §4 п.3). Счётчик живёт здесь,
-   наружу — bsp_capture_sensor_ovr_count(); войдёт в заголовок блока VLOG
-   на этапе контейнера (Docs/04 §3). */
-static volatile uint32_t g_capture_sensor_ovr;
+#define CAPTURE_ERR_PARSE_HEADER 12u
 
 /* Принятый пакет последней завершённой вычитки: буфер и длина. Ставятся
    ДО запуска потоков, читаются из прерывания TC (bsp_capture_parse_last_packet). */
@@ -202,6 +248,49 @@ static void capture_fail(uint32_t code)
 {
     g_last_capture_error = code;
     g_capture_errors++;
+}
+
+/**
+ * Событие SENSOR_OVR (Docs/02 §4 п.3 + «Разбор фреймов» 0x40; находка B6,
+ * этап D1.2b): ОДИН аккумулятор на все случаи переполнения на стороне
+ * датчика (fifo_bytes >= 1015 и skip-кадр 0x40) + бит SENSOR_OVR в ТЕКУЩИЙ
+ * набираемый слот кольца (Docs/04 §3.1 бит 1) — наружу через 16-байтный
+ * заголовок блока VLOG. Тот же путь поднимает маркер пустого FIFO 0x80 0x00
+ * и сбой чтения FIFO_LENGTH (0xFFFF): данные гарантированно теряются,
+ * флаг обязан быть видим на ПК (Docs/04 §4 — участок БПФ рвётся по флагу),
+ * а не только в UART-строке [RUN] ERR.
+ */
+static void capture_sensor_ovr_event(void)
+{
+    g_capture_sensor_ovr++;
+    ring_report_sample_loss(0u, true);
+}
+
+/**
+ * Учёт потерянных сэмплов сетки ODR (Docs/04 §3, этап D1.2b): продвигает
+ * local-аккумулятор модуля (диагностика UART) и сетку кольца (следующий
+ * опубликованный блок получит sample_index с видимым скачком lost >= 0).
+ */
+static void capture_account_lost(uint16_t samples)
+{
+    if (samples != 0u) {
+        g_capture_lost_samples += samples;
+        ring_report_sample_loss(samples, false);
+    }
+}
+
+/**
+ * Потеря хвоста принятого пакета (Docs/02 §4 «0x80 ... хвост обязан попасть
+ * в счётчик потерянных байт, а не исчезнуть молча» + «необработанный остаток
+ * обязан быть засчитан»): байты уже вычитаны из FIFO датчика и не вернутся;
+ * пересчёт в сэмплы — округление ВВЕРХ до целых фреймов (7 байт).
+ */
+static void capture_account_tail_loss(uint16_t bytes)
+{
+    if (bytes != 0u) {
+        capture_account_lost((uint16_t)((bytes + CAPTURE_FRAME_TOTAL_BYTES - 1u) /
+                                       CAPTURE_FRAME_TOTAL_BYTES));
+    }
 }
 
 void bsp_capture_error_raise(void)
@@ -445,7 +534,9 @@ bool bsp_capture_start_dma(uint8_t *dest_buf)
         return false;
     }
     if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
-        g_capture_sensor_ovr++; /* Docs/02 §4 п.3: SENSOR_OVR */
+        /* Docs/02 §4 п.3 + Docs/04 §3.1 бит 1 (D1.2b): почти полный FIFO —
+           единый аккумулятор + бит SENSOR_OVR в ТЕКУЩИЙ набираемый слот кольца */
+        capture_sensor_ovr_event();
     }
 
     /* Docs/02 §4 п.4: N = min(fifo_bytes, 252) */
@@ -549,29 +640,39 @@ void bsp_capture_dma_complete(void)
  */
 void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
 {
-    uint16_t i = 0u;
+    uint16_t idx = 0u;
+    uint16_t tail;
 
     if (buf == NULL || len == 0u) {
         capture_fail(CAPTURE_ERR_PARSE_ARGS);
         return;
     }
 
-    while (i < len) {
-        uint8_t hdr = buf[i];
+    while (idx < len) {
+        /* Docs/02 §4 (находка A12, D1.2b): заголовок сравнивается ПОСЛЕ маски
+           0xFC (BMI160_FIFO_TAG_INTR_MASK, _Inbox/bmi160_defs.h:250) — младшие
+           2 бита вендорского тега не значимы: 0x85/0x41 и т. п. легитимны и
+           больше не отвергаются как «сбой SPI» (прежняя потеря пакета молча) */
+        uint8_t hdr = (uint8_t)(buf[idx] & BMI160_FIFO_TAG_INTR_MASK);
 
         if (hdr == BMI160_FRAME_REGULAR_ACCEL) {
             int16_t x;
             int16_t y;
             int16_t z;
 
-            if (((uint32_t)i + 7u) > (uint32_t)len) {
-                break; /* неполный фрейм на конце пакета — ждём следующую вычитку */
+            if (((uint32_t)idx + CAPTURE_FRAME_TOTAL_BYTES) > (uint32_t)len) {
+                /* неполный фрейм на конце пакета: байты уже вычитаны из FIFO
+                   датчика и не вернутся — хвост ЗАСЧИТАН (Docs/02 §4), молча
+                   бросать пакет запрещено (rules/03-discipline) */
+                tail = (uint16_t)(len - idx);
+                capture_account_tail_loss(tail);
+                break;
             }
 
             /* {XL,XH,YL,YH,ZL,ZH} little-endian (Docs/02 §4, Docs/04 §3) */
-            x = (int16_t)((uint16_t)buf[i + 1u] | ((uint16_t)buf[i + 2u] << 8));
-            y = (int16_t)((uint16_t)buf[i + 3u] | ((uint16_t)buf[i + 4u] << 8));
-            z = (int16_t)((uint16_t)buf[i + 5u] | ((uint16_t)buf[i + 6u] << 8));
+            x = (int16_t)((uint16_t)buf[idx + 1u] | ((uint16_t)buf[idx + 2u] << 8));
+            y = (int16_t)((uint16_t)buf[idx + 3u] | ((uint16_t)buf[idx + 4u] << 8));
+            z = (int16_t)((uint16_t)buf[idx + 5u] | ((uint16_t)buf[idx + 6u] << 8));
 
             /* false — только настоящая авария состояния кольца. Переполнение
                кольца ring_push_sample() возвращает true и растёт
@@ -580,27 +681,61 @@ void bsp_capture_parse_fifo(uint8_t *buf, uint16_t len)
                 capture_fail(CAPTURE_ERR_RING_FULL);
                 return;
             }
-            i = (uint16_t)(i + 7u);
+            idx = (uint16_t)(idx + CAPTURE_FRAME_TOTAL_BYTES);
         } else if (hdr == BMI160_FRAME_EMPTY) {
-            break; /* Overread: Further валидных данных в пакете нет */
+            /* Маркер пустого FIFO 0x80 0x00 (Docs/02 §4: вендорский
+               FIFO_CONFIG_MSB_CHECK/LSB_CHECK, _Inbox/bmi160_defs.h:549-550):
+               ОБА байта — часть маркера, «0x00» не разбирается как следующий
+               заголовок. Дальше валидных данных в пакете нет; хвост после
+               маркера уже вычитан из FIFO — засчитать как потерю (Docs/02 §4),
+               молча бросать нельзя. Тот же флаг SENSOR_OVR, что у fifo >= 1015. */
+            idx = (uint16_t)(idx + 1u + BMI160_FRAME_EMPTY_DATA);
+            if (idx > len) {
+                idx = len;
+            }
+            capture_sensor_ovr_event();
+            capture_account_tail_loss((uint16_t)(len - idx));
+            break;
         } else if (hdr == BMI160_FRAME_SKIP) {
-            if (((uint32_t)i + 2u) > (uint32_t)len) {
+            uint16_t skipped;
+
+            if (((uint16_t)idx + 1u + BMI160_FRAME_SKIP_DATA) > (uint16_t)len) {
+                tail = (uint16_t)(len - idx);
+                capture_account_tail_loss(tail);
                 break;
             }
-            g_capture_skip_frames++; /* SENSOR_OVR для заголовка блока */
-            i = (uint16_t)(i + 2u);
+
+            /* skip_cnt = buf[idx + 1] (Docs/02 §4): пропущенные сэмплы —
+               в сетку ODR; ТОТ ЖЕ аккумулятор и ТОТ ЖЕ флаг SENSOR_OVR,
+               что у fifo_bytes >= 1015 (Docs/04 §3.1, находка B6, D1.2b) */
+            skipped = (uint16_t)buf[idx + 1u];
+            idx = (uint16_t)(idx + 1u + BMI160_FRAME_SKIP_DATA);
+            g_capture_sensor_ovr++;
+            g_capture_lost_samples += skipped;
+            ring_report_sample_loss(skipped, true);
         } else if (hdr == BMI160_FRAME_SENSORTIME) {
-            if (((uint32_t)i + 4u) > (uint32_t)len) {
+            if (((uint16_t)idx + 1u + BMI160_FRAME_SENSORTIME_DATA) > (uint16_t)len) {
+                tail = (uint16_t)(len - idx);
+                capture_account_tail_loss(tail);
                 break;
             }
-            i = (uint16_t)(i + 4u);
+            idx = (uint16_t)(idx + 1u + BMI160_FRAME_SENSORTIME_DATA);
         } else if (hdr == BMI160_FRAME_FIFO_CONFIG) {
-            if (((uint32_t)i + 2u) > (uint32_t)len) {
+            if (((uint16_t)idx + 1u + BMI160_FRAME_FIFO_CONFIG_DATA) > (uint16_t)len) {
+                tail = (uint16_t)(len - idx);
+                capture_account_tail_loss(tail);
                 break;
             }
-            i = (uint16_t)(i + 2u);
+            idx = (uint16_t)(idx + 1u + BMI160_FRAME_FIFO_CONFIG_DATA);
         } else {
-            break; /* заголовка нет в списке: сбой SPI или потеря синхронизации */
+            /* Заголовка нет в списке 0x84/0x80/0x40/0x44/0x48 (Docs/02 §4):
+               вероятный сбой SPI или потеря синхронизации кадров — разбор
+               прекращается, необработанный хвост пакета ЗАСЧИТАН (код 12),
+               молча бросать пакет запрещено (rules/03-discipline) */
+            capture_fail(CAPTURE_ERR_PARSE_HEADER);
+            tail = (uint16_t)(len - idx);
+            capture_account_tail_loss(tail);
+            break;
         }
     }
 }
@@ -668,10 +803,16 @@ static bool bsp_capture_start_dma_isr(uint8_t *dest_buf)
     g_capture_last_fifo_len = fifo_bytes; /* диагностический слепок и 0xFFFF, и 0 */
     if (fifo_bytes == BMI160_FIFO_LENGTH_SPI_ERROR) {
         capture_fail(CAPTURE_ERR_FIFO_LEN_SPI);
+        /* D1.2b: линия SPI1 мертва -> данные теряются гарантированно;
+           флаг SENSOR_OVR обязан дойти до заголовка блока (Docs/04 §3.1),
+           не только до UART-строки [RUN] ERR (запрет тихих отказов) */
+        capture_sensor_ovr_event();
         return false;
     }
     if (fifo_bytes >= BSP_CAPTURE_FIFO_OVR_BYTES) {
-        g_capture_sensor_ovr++; /* Docs/02 §4 п.3: SENSOR_OVR */
+        /* Docs/02 §4 п.3 + Docs/04 §3.1 бит 1 (D1.2b): тот же единый
+           аккумулятор и бит SENSOR_OVR, что у BOOT-пути и skip-кадров */
+        capture_sensor_ovr_event();
     }
 
     /* Docs/02 §4 п.5: N = min(fifo_bytes, 252), округление ВНИЗ до кратного 7;
@@ -883,6 +1024,47 @@ void bsp_capture_reset_resume(void)
     g_dma_stuck_ticks = 0u;
 }
 
+/**
+ * Температура датчика в тихом окне производителя (Docs/02 §5 «предпочтительный
+ * вариант», этап D1.2b): вызывается из TIM2_IRQHandler (stm32f4xx_it.c) только
+ * когда транзакции НЕТ — тот же гарантированно тихий кадр, что у запуска
+ * вычитки: g_dma_busy == false (проверяет вызывающий), потоки остановлены
+ * (TC их quiesce'ит), RXDMAEN/TXDMAEN сброшены (bsp_capture_dma_complete),
+ * CS = 1 (поднят тем же TC).
+ *
+ * Троттл — счётчик тиков TIM2 (10 мс): не чаще одного чтения на
+ * DRV_BMI160_TEMP_PERIOD_MS (500 мс >= 425 мс блока, Docs/02 §5). Значение
+ * кладётся в g_last_temp_i8 (drv_bmi160.c), его забирает потребитель в
+ * temp_i8 заголовка блока (Docs/04 §3). Сбой SPI1 — false, прежнее значение
+ * сохраняется, молчаливого отказа нет (счётчик ошибок растёт внутри
+ * drv_bmi160_read_temp_i8_isr).
+ */
+void bsp_capture_service_temperature_isr(void)
+{
+    static uint8_t ticks;
+
+    if (g_dma_busy || g_capture_reset_req) {
+        return;
+    }
+
+    if (ticks < CAPTURE_TEMP_TICKS) {
+        ticks++;
+        return;
+    }
+    /* Счётчик НЕ обнуляется и не переполняется: интервал между чтениями строго
+       >= CAPTURE_TEMP_TICKS тихих тиков. Особый случай — кольцо забито и
+       производитель молчит (потребитель отстаёт): тихие тики идут подряд,
+       счётчик упирается в UINT8_MAX и чтения идут не чаще каждого тика TIM2
+       (10 мс). Это осознанно: транзакция короткая (3 bounded-байта), SPI1 в
+       это время всё равно простаивает, а данные в этом состоянии теряются
+       независимо — молчать о температуре полезнее, чем иметь устаревшее значение. */
+    if (ticks < UINT8_MAX) {
+        ticks++;
+    }
+
+    (void)drv_bmi160_read_temp_i8_isr();
+}
+
 DMA_HandleTypeDef *bsp_capture_rx_dma_handle(void)
 {
     return &g_hdma_spi1_rx;
@@ -899,9 +1081,16 @@ uint8_t *bsp_capture_spi_buffer(void)
     return g_spi_rx_buf;
 }
 
-uint32_t bsp_capture_skip_frame_count(void)
+/* bsp_capture_skip_frame_count() УДАЛЁН на D1.2b (находка B6): отдельного
+   счётчика skip-фреймов больше нет — 0x40 и fifo_bytes >= 1015 питают один
+   аккумулятор g_capture_sensor_ovr (см. bsp_capture_sensor_ovr_count()). */
+
+uint32_t bsp_capture_lost_sample_count(void)
 {
-    return g_capture_skip_frames;
+    /* Учёт потерянных сэмплов сетки ODR (Docs/04 §3, D1.2b): skip-кадры 0x40
+       + засчитанные хвосты пакетов. Сброшенные кольцом блоки (680 за блок)
+       сюда НЕ входят — их считается кольцо (ring_overflow_count()). */
+    return g_capture_lost_samples;
 }
 
 uint32_t bsp_capture_error_count(void)

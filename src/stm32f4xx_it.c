@@ -223,6 +223,13 @@ void DMA2_Stream6_IRQHandler(void)
  *    Условие страховки — только fifo_bytes >= 7 («Правило слива» при этом
  *    ограничен лимитом цепочки 4).
  *
+ * 3) D1.2b (Docs/02 §5 «предпочтительный вариант»): в том же тихом окне
+ *    (g_dma_busy == false, CS = 1, потоки остановлены) производитель читает
+ *    температуру датчика — bsp_capture_service_temperature_isr() с троттлом
+ *    ~500 мс (счётчик тиков внутри bsp_capture.c). Bounded-регистры
+ *    (drv_bmi160_read_temp_i8_isr), молча читать температуру в другом месте
+ *    запрещено: SPI1 принадлежит производителю.
+ *
  * Главный цикл FIFO_LENGTH больше не опрашивает (Docs/05 §2.1). Прежний
  * g_tim2_poll_flag удалён (D1.2a). Обращений к HAL_GetTick(), HAL_Delay(),
  * HAL_SPI_* в этом ISR нет.
@@ -245,6 +252,11 @@ void TIM2_IRQHandler(void)
         } else {
             /* Страховка потерянного фронта INT1: та же процедура производителя */
             bsp_capture_service_from_isr(bsp_capture_spi_buffer(), true);
+            /* D1.2b: после drain, в тихом окне (g_dma_busy == false) —
+               троттлируемое чтение temp_i8 (Docs/02 §5). Если страховка
+               только что запустила вычитку, окно уже не тихо: service
+               сам проверит g_dma_busy и пропустит чтение */
+            bsp_capture_service_temperature_isr();
         }
     }
 
