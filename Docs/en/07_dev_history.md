@@ -33,7 +33,8 @@ bug hunting, rejected options, the audit journal (`A..`, `B..`, `W-..`, `BUG-..`
 | M2.3 | `03896de`, `43d21c3` | `tools/vlog2csv.py`: parsing + FFT + self-test; three-panel plot with spectrogram and zoomed FFT |
 | M2-fix | `4b0de85` | `sample_index` = position of the **first** sample of the block (A37) + fixing `%lu` in UART (A38) |
 | M3 ("night package") | `ae4eeb6` (the commit message wrongly labels it `M2`) | `RCC->CSR` (reset cause) → `reset_cause_last` `0x24`, ODR calibration via `TIM2` → `measured_odr_mhz` `0x20`, `__WFI()`, in `vlog2csv.py` — `--hp-hz`, `--spike-lsb`/`--spike-drop`, clipping |
-| after `ae4eeb6` (working state, `Docs/04` and `tools/vlog2csv.py` uncommitted) | — | Tonal automatic interval selection instead of a broadband-energy rank, `--max-intervals`, `--zoom-span`, percentile `dBg` scale + `colorbar`; self-test 54 checks |
+| after `ae4eeb6` | `2f15087`, `be44f9d` | Tonal automatic interval selection instead of a broadband-energy rank, `--max-intervals`, `--zoom-span`, percentile `dBg` scale + `colorbar`; self-test 54 checks. The normative `Docs/04` and `tools/vlog2csv.py` are committed (`be44f9d`), `Docs/en/` and `README.md` in `2f15087` |
+| 2026-12-01, bench endurance ≈2 h | — (measurement, code unchanged) | `LOG_0003.BIN`: 17 023 blocks, 11 575 046 samples, 0 lost, 0 `L1`, `svc max = 29 ms` — §14 |
 
 ---
 
@@ -406,3 +407,63 @@ The current baseline is in `Docs/01 §5.1` and `Docs/reference/mem_report.txt`. 
 (`g_measured_odr_mhz` + `g_reset_cause_mask` + alignment gaps), MSP peak +8 B (`main` frame 160 → 168 release,
 40 → 48 debug). The `RAM:` line of the PlatformIO report (3312…3520 B) is unusable for acceptance: the
 `SIZEDATAREGEXP` pattern does not see `.d1ram`/`.ccmram`.
+
+---
+
+## 14. Bench endurance ≈2 h: `LOG_0003.BIN` (2026-12-01)
+
+**Measurement conditions.** Bench stand: powered from USB + WeAct MiniDebugger (not the battery), `env:debug`
+(`-Og -g3`), `DEBUG_UART = 1`, profile 1600 Hz / OSR2 / ±16 g (`include/config.h`), Kingston Industrial
+8 GB card in 1-bit @ 24 MHz mode (`Docs/03 §2.2`). The session was stopped by the `PC13` button — hence
+`PARTIAL` in the last block. Parsing: `tools/vlog2csv.py`. `LOG_0003.BIN` itself does not enter git
+(`LOG_*.BIN` is ignored), so the evidence is the parse output recorded here.
+
+| Metric | Value |
+|---|---|
+| Duration | `7130.793 s` = 1 h 58 min 51 s |
+| Blocks and volume | `17 023` data blocks = `69 730 304 B` of payload (+ 4096 B file header) |
+| Samples | `11 575 046` |
+| Integrity | blocks with a mismatched `crc32_payload`: **0**, suspicious headers (§3.2): **0**, lost samples: **0** |
+| Firmware report | `write errors = 0`, `L1 = 0`, `ring dropped = 0` |
+| Session flags | `OVERFLOW = 0`, `SENSOR_OVR = 0`, `PARTIAL = 1`, `VDD_LOW = 0` |
+| BOOT telemetry | `VDD = 3204 mV`, `measured_odr = 1623.248 Hz` (`TIM2`), `reset_cause = 0x0C` = `SFTR + PIN`, `temp_i8 = 25..28 °C` |
+| Block service budget | `svc avg = 3 ms`, `svc max = 29 ms` against the `425 ms` norm (`Docs/03 §2.4`) |
+| Automatic tonal interval selection (`--plot`) | `175.42 Hz / 0.0169 g` at `1359.9..1383.1 s`; `133.28 Hz / 0.0098 g` at `1398.1..1410.4 s` |
+
+**Arithmetic consistency (a check that does not trust the firmware).** `17 022 × 680 + 86 = 11 575 046` —
+the last `PARTIAL` block holds 86 samples, all the rest are full. `11 575 046 / 7130.793 s = 1623.25 Hz` —
+this matches `measured_odr_mhz` from the file header (`0x20`). So the `sample_index` grid has no holes over
+2 h and the ring (15 preserved blocks = `6375 ms`) never overflowed: `svc max = 29 ms` is **0.46 %** of the
+ring reserve and **6.8 %** of the `425 ms` budget.
+
+**What this run confirms.**
+* 1 bit @ 24 MHz on this card sustains a continuous recording **35 ×** longer than the previous largest
+  bench file (`LOG_0002.BIN` — 1 974 272 B = 481 blocks ≈ 3.4 min; `LOG_0001.BIN` — 1 761 280 B = 429 blocks
+  ≈ 3.0 min) with not a single `OVERFLOW`, `SENSOR_OVR` or `L1`. Effective throughput
+  `69 730 304 / 7130.793` = **9779 B/s**, `8594` blocks/h, **35.2 MB/h** — i.e. exactly 1.45 % above the
+  nominal `9638 B/s` / `34.7 MB/h`, by as much as the actual ODR is higher.
+* The card capacity estimate is corrected downwards by measurement: 8 GB at `35.2 MB/h` ≈ **227 h**
+  instead of the nominal 230 h (`Docs/04 §1.3`).
+* `measured_odr` again lands inside the earlier estimate "the BMI160 RC oscillator drifts by 1…2 %" (§8):
+  **+1.45 %** against nominal — within the `Docs/06 §4` threshold ("deviation > 2 % → suspect the
+  generator/supply"). Without the `0x20` field the frequencies of this file would have been understated by
+  the same 1.45 % (`175.42 Hz` would have appeared as `172.91 Hz`).
+* `reset_cause = 0x0C` = `SFTR + PIN`: the previous reset was a software one (flashing over SWD), not
+  `IWDG`/`BOR`; the `[BOOT] WARN: unattended reset` line did not appear — there was no silent reset in this
+  session (§8).
+* `temp_i8` rose from 25 to 28 °C over 2 h — visible self-heating (sensor + MCU under continuous read-out
+  and writing). The 3 °C span does not require revising the profile, but it records that `temp_i8` must be
+  read per session and must not be treated as a constant (§9, `Docs/02 §5`).
+
+**What this run does NOT close (acceptance in `Docs/05 §3` remains open).**
+* Power was not from the battery: `VDD = 3204 mV` was taken from USB/the debugger, so `VDD_LOW = 0` says
+  nothing about the behaviour under SD-write current pulses from the ER14505M/S and the 220 µF capacitor
+  (`Docs/05 §4`).
+* Operation at −20 °C was not tested.
+* Pulling the power during recording (an item of the acceptance list `Docs/05 §3`) was not performed: the
+  session ended by button, so the path "some written blocks lie beyond `st_size`" was not observed on a live
+  2-hour file; it is covered only by the self-test and the parsing rules of `Docs/04 §4`.
+* "Card full" and removing the card mid-`RECORDING` were not repeated in this run; the near-full-card hang
+  (stage 2 §6, `4482 ms` → progress watchdog 4.0 s → code 4) is **not** cleared by this run: more than
+  7 GB remained free on the 8 GB card.
+* The L1 ladder is still not verified on hardware (stage 3 §6 — SKIPPED).
