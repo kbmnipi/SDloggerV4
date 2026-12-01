@@ -31,9 +31,11 @@ time = index / эффективная частота — это и есть ис
 
 CSV-экспорт и диагностика работают на стандартной библиотеке. БПФ требует numpy;
 без numpy разбор и CSV всё равно выполняются (Docs/04 §4 п.3 опционален).
-Графический разбор (3 панели: временной ряд, спектрограмма, зум-БПФ интервала)
-необязателен и требует matplotlib (Docs/04 §4 п.4); без matplotlib разбор, CSV и
-БПФ тоже работают.
+Графический разбор (3 ряда: временной ряд, спектрограмма, и по одному зум-БПФ на
+каждый тональный интервал) необязателен и требует matplotlib (Docs/04 §4 п.4); без
+matplotlib разбор, CSV и БПФ тоже работают. Интервалы ищутся по ТОНАЛЬНОСТИ кадров
+спектрограммы (вершина над медианой спектра кадра), а не по broadband-энергии:
+короткий шок 5..12 г больше не перебивает устойчивую вибрацию 0.02 г.
 
 Использование:
   python tools/vlog2csv.py LOG_0001.BIN -o log.csv
@@ -41,6 +43,7 @@ CSV-экспорт и диагностика работают на станда�
   python tools/vlog2csv.py LOG_0001.BIN --no-fft -o log.csv
   python tools/vlog2csv.py LOG_0001.BIN --plot
   python tools/vlog2csv.py LOG_0001.BIN --plot-out vib.png --fmin 10 --fmax 400
+  python tools/vlog2csv.py LOG_0001.BIN --plot-out vib.png --max-intervals 3 --zoom-span 30
   python tools/vlog2csv.py LOG_0001.BIN --plot-out vib.png --t-start 12 --t-end 16.5
   python tools/vlog2csv.py LOG_0001.BIN --nominal-odr        # игнорировать measured_odr_mhz
   python tools/vlog2csv.py LOG_0001.BIN --hp-hz 0.5          # ФВЧ 0.5 Гц (умолч. 1.0, 0 = выкл)
@@ -123,12 +126,73 @@ DEFAULT_FMAX_HZ = 400.0   # верхняя граница (профиль 1600 �
 STFT_WIN = 1024           # окно Ханна спектрограммы (0.64 с при 1600 Гц)
 STFT_HOP = 256            # сдвиг окна (4x перекрытие)
 ZOOM_NFFT = 65536         # zero-padding высокоразрешающего БПФ интервала
-ZOOM_MAX_INTERVALS = 2    # авто-выбор 1..2 самых сильных интервалов
 ZOOM_MIN_FREQ_HZ = 5.0    # вибрационный транзиент: пик обязан быть выше 5 Гц (Docs/04 §4 п.4)
-ZOOM_MIN_DURATION_S = 0.25
-ZOOM_MERGE_GAP_S = 0.10
 ZOOM_MIN_SAMPLES = 256
 PLOT_DPI = 140
+
+# --- тональное (резонансное) детектирование интервалов, Docs/04 §4 п.4 ---
+# broadband-энергия НЕ годится как критерий: короткий шок 5..12 г даёт в полосе
+# энергию на порядки выше steady-вибрации 0.02 г, но спектр шока плоский.
+# Критерий — ТОНАЛЬНОСТЬ кадра: вершина над медианой спектра кадра в полосе.
+TONAL_RATIO_MIN = 4.0        # вершина >= 4x медианы спектра кадра (12 дБ, Docs/04 §4 п.4)
+TONAL_FLOOR_EPS = 1e-9       # защита от 0/0 в тихих кадрах (тот же пол, что и в dBg)
+TONAL_PEAK_FLOOR_MULT = 3.0  # вершина кадра обязана быть выше 3x глобальной медианы шума
+# Абсолютный порог вершины, g: 1 мг == 2 LSB при 2048 LSB/g (Docs/04 §2 профиль ±16 g).
+# Без него тихие кадры проходят тест «вершина/медиана»: у широкополосной утечки
+# (хвост постоянной и краёв транзиента, ~1e-8 g) отношение пика к медиане сотни,
+# хотя вибрации в кадре нет (Docs/04 §4 п.4).
+TONAL_MIN_ABS_G = 1e-3
+# Локальный спектральный континуум (шумовое основание под вершиной) — бегущая
+# медиана |S| по частоте. Ordinary median по всей полосе путает 1/f-хвост утечки
+# с тональностью (пик/медиана сотни), бегущая медиана его вычитает: узкая
+# резонансная линия остаётся, наклонный фон и плоский импульс — нет (Docs/04 §4 п.4).
+CONT_MED_BINS = 17              # ~26 Гц при бине спектрограммы 1.5625 Гц
+CONT_CHUNK = 96                 # кадров за проход: память скользящего окна
+
+
+def _spectral_continuum(band, win=CONT_MED_BINS):
+    """Бегущая медиана спектра по частоте: оценка noise floor НЕ по всей полосе, а
+    локально под каждой вершиной. band — |S(f,t)| (nbins x nframes); край полосы
+    продолжает себя (mode=edge), чтобы не занижать континуум у границы."""
+    nbins, nframes = band.shape
+    w = int(win)
+    if w % 2 == 0:
+        w += 1
+    if nbins < 3:
+        return band.copy()
+    w = max(3, min(w, nbins if nbins % 2 else nbins - 1))
+    pad = w // 2
+    padded = np.empty((nbins + 2 * pad, nframes), dtype=band.dtype)
+    padded[pad:pad + nbins, :] = band
+    padded[:pad, :] = band[0, :]
+    padded[pad + nbins:, :] = band[-1, :]
+    out = np.empty_like(band)
+    for j0 in range(0, nframes, CONT_CHUNK):
+        j1 = min(nframes, j0 + CONT_CHUNK)
+        views = np.lib.stride_tricks.sliding_window_view(padded[:, j0:j1], w, axis=0)
+        out[:, j0:j1] = np.median(views, axis=2)
+    return out
+TONAL_MERGE_GAP_S = 0.30     # провал амплитуды короче 0.3 с не рывает один тест
+TONAL_MIN_DURATION_S = 1.5   # предпочтительны устойчивые интервалы (Docs/04 §4 п.4)
+TONAL_FALLBACK_DURATION_S = 0.35  # допускается, только если устойчивых нет вообще
+DEFAULT_MAX_INTERVALS = 3    # --max-intervals: сколько интервалов выбирать (Docs/04 §4 п.4)
+MAX_INTERVALS_MIN = 1
+MAX_INTERVALS_MAX = 6
+DEFAULT_ZOOM_SPAN_HZ = 30.0  # --zoom-span: полуширина зума нижней панели вокруг пика
+# Цвета подсветки интервалов (панели 1/2/3 связаны одним цветом на интервал):
+INTERVAL_COLORS = ("#2ca02c", "#ff7f0e", "#9467bd", "#17becf", "#e377c2", "#8c564b")
+SPECTRUM_DB_VMIN_PCT = 10.0   # нижний перцентиль шкалы dBg (Docs/04 §4 п.4)
+SPECTRUM_DB_VMAX_PCT = 99.5   # верхний перцентиль шкалы dBg
+SPECTRUM_DB_MIN_SPAN = 6.0    # минимальный разбор шкалы, если перцентили слились
+FIG_SIZE_IN = (14.0, 10.5)    # размер фигуры 3-рядной компоновки (Docs/04 §4 п.4)
+GRID_HEIGHT_RATIOS = (1.0, 1.2, 1.1)  # ряды: время / спектрограмма / зум-БПФ
+# Текстовая нагрузка компоновки constrained_layout должна оставаться умеренной,
+# иначе высота осей схлопывается (замерялось: умолчания полей + эти кеги/деление
+# дают 0 пересечений текстов при 1..6 интервалах).
+CL_TICK_NBINS_X = 6           # делений оси f в нижней панели (метки не сливаются)
+CL_TICK_NBINS_Y = 4
+CL_TICK_LABELSIZE = 7
+ANNOT_Y_FRAC = 0.97           # метка интервала на спектрограмме: верхняя полоса ряда
 
 # Структура заголовка файла, Docs/04 §2 (смещения проверяются verify_formats()):
 #   0x00 char[4] magic | 0x04 u16 version   | 0x06 u16 header_size | 0x08 u32 sample_rate_hz
@@ -928,31 +992,56 @@ def segment_stft(t, x, y, z, sample_rate_hz, win, hop, hp_hz=0.0):
     return freqs, mag, db, ft
 
 
-def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax, hp_hz=0.0):
-    """Авто-выбор 1..2 самых сильных транзиентных интервалов по спектрограмме
-    (Docs/04 §4 п.4). Кандидат — непрерывная группа фреймов с энергией в полосе
-    выше уровня шума (слияние групп ближе ZOOM_MERGE_GAP_S), обязательны
-    длительность >= ZOOM_MIN_DURATION_S и частота пика > ZOOM_MIN_FREQ_HZ
-    (т.е. вибрация, а не медленный дрейф; узкий резонансный пик — законный
-    транзиент, поэтому шириной полосы он НЕ отбраковывается, она только
-    сообщается). stfts — по одному entry на участок (через дырку не сшиваем).
-    hp_hz — нижняя граница поиска (тот же ФВЧ, что и в БПФ): медленный дрейф не
-    может быть выбран вибрационным транзиентом.
-    Возвращает список dict(t0, t1, f_peak, bandwidth, strength, seg) по t0."""
-    hop = STFT_HOP
-    step = hop / float(sample_rate_hz)
+def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax, hp_hz=0.0,
+                               max_intervals=DEFAULT_MAX_INTERVALS):
+    """Авто-выбор ТОНАЛЬНЫХ (резонансных) интервалов по спектрограмме
+    (Docs/04 §4 п.4). Прежний ранг по broadband-энергии в полосе ослеплен:
+    короткий шок 5..12 г даёт энергию на порядки выше steady-вибрации 0.02 г,
+    поэтому ранг заменён на тональность кадра:
+
+      peak_amp(t)  = max_f |S(f,t)|  в полосе [fmin, fmax];
+      noise_floor(t) = median_f |S(f,t)| в той же полосе (глобальный уровень шума);
+      cont(f,t)    = бегущая медиана |S(f,t)| по частоте (_spectral_continuum), т.е.
+                     локальный континуум ПОД вершиной;
+      tonal_ratio(t) = peak_amp(t) / max(cont(f_peak(t),t), TONAL_FLOOR_EPS)
+                     (12 дБ == TONAL_RATIO_MIN = 4.0);
+      кадр тонально-активен, если tonal_ratio >= TONAL_RATIO_MIN И
+      peak_amp >= max(TONAL_PEAK_FLOOR_MULT * median(noise_floor) по всему участку,
+                      TONAL_MIN_ABS_G)
+      (широкополосный импульс имеет плоский спектр -> континуум под вершиной равен
+      самой вершине -> tonal_ratio ~ 1 -> отбраковывается, хотя его энергия
+      максимальна; наклонный 1/f-хвост утечки к низким частотам тоже отбраковывается,
+      остаток округления тихого кадра — абсолютным порогом вершины).
+
+    Смежные активные кадры с разрывом <= TONAL_MERGE_GAP_S сливаются (короткий
+    провал амплитуды не рывает один тест). Обязательны длительность
+    >= TONAL_MIN_DURATION_S (устойчивый тест) и частота пика > ZOOM_MIN_FREQ_HZ
+    (вибрация, а не медленный дрейф; узкий резонансный пик не отбраковывается —
+    ширина полосы только сообщается). Кандидаты короче TONAL_MIN_DURATION_S
+    допускаются лишь как откат, если устойчивых интервалов нет вообще.
+    Ранг — tonal_score = median(tonal_ratio в интервале) * sqrt(длительность),
+    а НЕ энергия. stfts — по одному entry на участок (через дырку не сшиваем).
+    hp_hz — нижняя граница поиска (тот же ФВЧ, что и в БПФ).
+    Возвращает список dict(t0, t1, duration, f_peak, bandwidth, strength,
+    tonal_ratio, tonal_ratio_max, tonal_score, seg), отсортированный по t0."""
+    step = STFT_HOP / float(sample_rate_hz)
+    max_intervals = max(MAX_INTERVALS_MIN, min(MAX_INTERVALS_MAX, int(max_intervals)))
     cand = []
     for num, (freqs, mag, db, ft) in enumerate(stfts, start=1):
         lo_lim = max(float(fmin), float(hp_hz))
         band = (freqs >= lo_lim) & (freqs <= fmax)
         if not np.any(band) or mag.shape[1] == 0:
             continue
-        energy = (mag[band, :] ** 2).sum(axis=0)
-        peak = float(energy.max())
-        base = float(np.median(energy))
-        if peak <= base:
-            continue
-        active = energy > (base + 0.3 * (peak - base))
+        band_mag = mag[band, :]                     # |S(f,t)| в полосе
+        peak = band_mag.max(axis=0)                 # peak_amp(t)
+        floor = np.median(band_mag, axis=0)         # noise_floor(t) по всей полосе
+        cont = _spectral_continuum(band_mag)        # континуум под вершиной
+        kpk = np.argmax(band_mag, axis=0)
+        under = cont[kpk, np.arange(len(peak))]
+        ratio = peak / np.maximum(under, TONAL_FLOOR_EPS)   # тональность кадра
+        global_floor = float(np.median(floor))
+        peak_gate = max(TONAL_PEAK_FLOOR_MULT * global_floor, TONAL_MIN_ABS_G)
+        active = (ratio >= TONAL_RATIO_MIN) & (peak >= peak_gate)
         groups = []
         i = 0
         nfr = len(active)
@@ -967,7 +1056,7 @@ def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax, hp_hz=0.0):
             i = j + 1
         merged = []
         for g in groups:
-            if merged and (ft[g[0]] - ft[merged[-1][1]]) <= ZOOM_MERGE_GAP_S:
+            if merged and (ft[g[0]] - ft[merged[-1][1]]) <= TONAL_MERGE_GAP_S:
                 merged[-1][1] = g[1]
             else:
                 merged.append(g)
@@ -975,28 +1064,45 @@ def detect_vibration_intervals(stfts, sample_rate_hz, fmin, fmax, hp_hz=0.0):
         for i0, i1 in merged:
             t0 = ft[i0]
             t1 = ft[i1] + step
-            if (t1 - t0) < ZOOM_MIN_DURATION_S:
+            dur = float(t1 - t0)
+            if dur < TONAL_FALLBACK_DURATION_S:
                 continue
-            ssum = mag[band][:, i0:i1 + 1].sum(axis=1)
-            k = int(np.argmax(ssum))
-            pmax = float(ssum[k])
+            mspec = band_mag[:, i0:i1 + 1].mean(axis=1)   # спектр интервала
+            k = int(np.argmax(mspec))
+            pmax = float(mspec[k])
             f_peak = float(band_freqs[k])
-            if pmax <= 0.0 or f_peak < ZOOM_MIN_FREQ_HZ:
+            if pmax <= 0.0:
+                continue
+            if k == 0 or k == len(mspec) - 1:
+                # Пик на границе полосы — монотонный хвост утечки к постоянным/низким
+                # частотам, а не резонансная линия: отбраковка с сообщением (запрет
+                # молчаливых замен, Docs/04 §4 п.4).
+                print("[PLOT] NOTE: кандидат %.3f..%.3f с отбракован: вершина %.2f Гц "
+                      "на границе полосы %.1f..%.1f Гц (хвост низкой частоты, не "
+                      "резонансная линия)" % (t0, t1, f_peak, lo_lim, fmax))
+                continue
+            if f_peak < ZOOM_MIN_FREQ_HZ:
                 continue
             half = 0.5 * pmax
             lo = k
-            while lo > 0 and ssum[lo - 1] >= half:
+            while lo > 0 and mspec[lo - 1] >= half:
                 lo -= 1
             hi = k
-            while hi < len(ssum) - 1 and ssum[hi + 1] >= half:
+            while hi < len(mspec) - 1 and mspec[hi + 1] >= half:
                 hi += 1
             bw = float(band_freqs[hi] - band_freqs[lo])
-            cand.append({"t0": float(t0), "t1": float(t1),
+            cand.append({"t0": float(t0), "t1": float(t1), "duration": dur,
                          "f_peak": f_peak, "bandwidth": bw,
-                         "strength": float(energy[i0:i1 + 1].max()),
+                         "strength": float(peak[i0:i1 + 1].max()),
+                         "tonal_score": float(np.median(ratio[i0:i1 + 1]))
+                                          * math.sqrt(dur),
+                         "tonal_ratio": float(np.median(ratio[i0:i1 + 1])),
+                         "tonal_ratio_max": float(ratio[i0:i1 + 1].max()),
                          "seg": num})
-    cand.sort(key=lambda d: -d["strength"])
-    picked = cand[:ZOOM_MAX_INTERVALS]
+    sustained = [d for d in cand if d["duration"] >= TONAL_MIN_DURATION_S]
+    pool = sustained if sustained else cand
+    pool.sort(key=lambda d: -d["tonal_score"])
+    picked = pool[:max_intervals]
     picked.sort(key=lambda d: d["t0"])
     return picked
 
@@ -1089,14 +1195,23 @@ def matplotlib_available():
 
 
 def plot_log(segments, sample_rate_hz, args, file_label):
-    """Графический разбор (Docs/04 §4 п.4), три ряда:
-      1) AC временной ряд X/Y/Z (g, среднее вычтено на участке) с отметками границ
-         участков (OVERFLOW / SENSOR_OVR / дырка по sample_index) и подсветкой
-         выбранных интервалов;
-      2) спектрограмма |S| = sqrt(Sx^2+Sy^2+Sz^2) в dBg (окно Ханна 1024, hop 256,
-         inferno) в полосе [fmin, fmax] с метками пиков интервалов;
-       3) высокоразрешающий БПФ (Hann, zero-padding >= 65536) выбранного или
-          авто-найденного интервала, пик и амплитуда — в заголовке панели.
+    """Графический разбор (Docs/04 §4 п.4), три ряда компоновки constrained_layout
+    (фигура FIG_SIZE_IN дюймов, PLOT_DPI dpi, ряды gs[3, max(1, n_intervals)] с
+    height_ratios GRID_HEIGHT_RATIOS), поэтому заголовки и подписи осей не
+    наезжают друг на друга:
+      1) gs[0, :]   AC временной ряд X/Y/Z (g, среднее вычтено на участке), пунктир —
+                    границы участков (OVERFLOW / SENSOR_OVR / дырка по sample_index),
+                    каждый выбранный интервал подсвечен axvspan своим цветом;
+      2) gs[1, :]   спектрограмма |S| = sqrt(Sx^2+Sy^2+Sz^2) в dBg (окно Ханна 1024,
+                    hop 256, inferno) в полосе [fmin, fmax] с перцентильной обрезкой
+                    шкалы (p10..p99.5) и отдельной шкалой colorbar; границы
+                    интервалов — вертикальный пунктир тем же цветом;
+      3) gs[2, i]   по одному ЗУМ-БПФ (Hann, zero-padding >= %d) на каждый
+                    выбранный интервал, рядом по горизонтали: ось X ограниченна
+                    [f_peak - zoom_span, f_peak + zoom_span] в пределах [fmin, fmax],
+                    заголовок — время интервала, уточнённая частота пика и амплитуда
+                    dominant-оси (g), окрашенный в цвет интервала; легенда — пик и
+                    амплитуда каждой оси.
     sample_rate_hz — ЭФФЕКТИВНАЯ частота (measured_odr_mhz / --nominal-odr,
     Docs/04 §2 @0x20): и время, и частоты панелей строятся по ней. ФВЧ args.hp_hz
     применяется к спектрограмме и к зум-БПФ так же, как к файловому БПФ.
@@ -1122,18 +1237,37 @@ def plot_log(segments, sample_rate_hz, args, file_label):
     stfts = [segment_stft(t, x, y, z, sample_rate_hz, STFT_WIN, STFT_HOP, hp_hz=hp)
              for (t, x, y, z) in ac]
 
+    max_iv = max(MAX_INTERVALS_MIN, min(MAX_INTERVALS_MAX,
+                                        int(getattr(args, "max_intervals",
+                                            DEFAULT_MAX_INTERVALS))))
+    zoom_span = float(getattr(args, "zoom_span", DEFAULT_ZOOM_SPAN_HZ))
+
+    det = []
     if args.t_start is not None or args.t_end is not None:
         if args.t_start is None or args.t_end is None or args.t_end <= args.t_start:
             print("[PLOT] ERR: --t-start и --t-end обязаны быть парой, --t-end > --t-start",
                   file=sys.stderr)
             return 1, []
         windows = [(float(args.t_start), float(args.t_end))]
-        mode = "ручной"
+        mode = "ручной (одно окно пользователя)"
     else:
         det = detect_vibration_intervals(stfts, sample_rate_hz, args.fmin, args.fmax,
-                                         hp_hz=hp)
+                                         hp_hz=hp, max_intervals=max_iv)
         windows = [(d["t0"], d["t1"]) for d in det]
-        mode = "авто"
+        mode = ("авто (тональность: peak_amp >= %.1f = %.1f дБ над медианой спектра "
+                "кадра и >= %.1f x глобальной медианы шума; слияние кадров <= %.2f с; "
+                "ранг median(tonal_ratio)*sqrt(t); устойчивые >= %.2f с, откат "
+                ">= %.2f с; не более %d)"
+                % (TONAL_RATIO_MIN, 20.0 * math.log10(TONAL_RATIO_MIN),
+                   TONAL_PEAK_FLOOR_MULT, TONAL_MERGE_GAP_S, TONAL_MIN_DURATION_S,
+                   TONAL_FALLBACK_DURATION_S, max_iv))
+        for d in det:
+            print("[PLOT] тон-интервал %.3f..%.3f с (%.2f с, участок %d): пик %.2f Гц "
+                  "(-3 дБ %.1f Гц), вершина %.4f g, тональность медиана %8.1f "
+                  "(макс %8.1f), ранг %.1f"
+                  % (d["t0"], d["t1"], d["duration"], d["seg"], d["f_peak"],
+                     d["bandwidth"], d["strength"], d["tonal_ratio"],
+                     d["tonal_ratio_max"], d["tonal_score"]))
         if not windows:
             best = None
             for i, (freqs, mag, db, ft) in enumerate(stfts):
@@ -1142,10 +1276,10 @@ def plot_log(segments, sample_rate_hz, args, file_label):
                 band = (freqs >= args.fmin) & (freqs <= args.fmax)
                 if not np.any(band):
                     continue
-                energy = (mag[band, :] ** 2).sum(axis=0)
-                k = int(np.argmax(energy))
-                if best is None or energy[k] > best[0]:
-                    best = (float(energy[k]), float(ft[k]))
+                peak = mag[band, :].max(axis=0)   # peak_amp(t), не энергия
+                k = int(np.argmax(peak))
+                if best is None or peak[k] > best[0]:
+                    best = (float(peak[k]), float(ft[k]))
             if best is None:
                 print("[PLOT] ERR: спектрограмма пуста — интервал не выбран", file=sys.stderr)
                 return 1, []
@@ -1154,10 +1288,11 @@ def plot_log(segments, sample_rate_hz, args, file_label):
             w0 = max(t_lo, best[1] - 1.0)
             w1 = min(t_hi, best[1] + 1.0)
             if w1 <= w0:
-                w1 = w0 + ZOOM_MIN_DURATION_S
+                w1 = w0 + TONAL_FALLBACK_DURATION_S
             windows = [(w0, w1)]
-            mode = "авто (транзиентов с пиком выше %.1f Гц выше уровня шума нет, " \
-                   "взят самый энергичный кадр %.3f..%.3f с)" % (ZOOM_MIN_FREQ_HZ, w0, w1)
+            mode = "авто (тональных транзиентов с пиком выше %.1f Гц и вершиной >= %.1f x " \
+                   "медианы шума нет, взят кадр с наибольшей вершиной %.3f..%.3f с)" % (
+                       ZOOM_MIN_FREQ_HZ, TONAL_PEAK_FLOOR_MULT, w0, w1)
 
     print("[PLOT] частота осей: %.3f Гц (эффективная: measured ODR по умолчанию, "
           "Docs/04 §2 @0x20), ФВЧ: %s"
@@ -1165,9 +1300,19 @@ def plot_log(segments, sample_rate_hz, args, file_label):
              "отключён (--hp-hz 0)" if hp <= 0.0 else "%.2f Гц" % hp))
     print("[PLOT] интервалы (%s): %s"
           % (mode, ", ".join("%.3f..%.3f с" % (w[0], w[1]) for w in windows)))
+    iv_colors = [INTERVAL_COLORS[i % len(INTERVAL_COLORS)] for i in range(len(windows))]
+    iv_hint = []
+    for (t0, t1) in windows:
+        hint = None
+        for d in det:
+            if abs(d["t0"] - t0) <= 1e-9 and abs(d["t1"] - t1) <= 1e-9:
+                hint = d
+                break
+        iv_hint.append(hint)
 
     spectra = []
     summary = []
+    iv_best = []          # по окну: (участок, ось, Гц, g) strongest-пика либо None
     for wi, (t0, t1) in enumerate(windows, start=1):
         got = []
         for i, a in enumerate(ac):
@@ -1179,7 +1324,11 @@ def plot_log(segments, sample_rate_hz, args, file_label):
             print("[PLOT] WARN: в окне %.3f..%.3f с нет участка с >= %d сэмплами — "
                   "нижняя панель пустая" % (t0, t1, ZOOM_MIN_SAMPLES))
         spectra.append(got)
+        best = None
         for (seg_i, (freqs, mags, peaks, length)) in got:
+            top = max(peaks.items(), key=lambda kv: kv[1][1])
+            if best is None or top[1][1] > best[3]:
+                best = (seg_i, top[0], top[1][0], top[1][1])
             print("[PLOT] окно %d (участок %d, %.3f..%.3f с, %d сэмплов): "
                   "X %.2f Hz %8.4f g | Y %.2f Hz %8.4f g | Z %.2f Hz %8.4f g"
                   % (wi, seg_i, t0, t1, length,
@@ -1187,14 +1336,18 @@ def plot_log(segments, sample_rate_hz, args, file_label):
                      peaks["z"][0], peaks["z"][1]))
             summary.append({"window": (t0, t1), "segment": seg_i,
                             "samples": length, "peaks": peaks})
+        iv_best.append(best)
 
-    ncols = max(1, min(ZOOM_MAX_INTERVALS, len(windows)))
-    fig = plt.figure(figsize=(12.0, 9.0))
-    grid = fig.add_gridspec(3, ncols, height_ratios=[1.1, 1.5, 1.4])
+    ncols = max(1, len(windows))
+    from matplotlib.ticker import MaxNLocator
+    # constrained_layout по умолчанию: заголовки, деления и подписи каждого ряда входят
+    # в границы фигуры. Принудительные поля (set_constrained_layout_pads) при трёх рядах
+    # схлопывают высоту осей до нуля (UserWarning) — проверено, умолчания лучше.
+    fig = plt.figure(figsize=FIG_SIZE_IN, dpi=PLOT_DPI, constrained_layout=True)
+    grid = fig.add_gridspec(3, ncols, height_ratios=list(GRID_HEIGHT_RATIOS))
     ax_t = fig.add_subplot(grid[0, :])
     ax_s = fig.add_subplot(grid[1, :])
-    axes_f = [fig.add_subplot(grid[2, w]) if ncols > 1 else fig.add_subplot(grid[2, :])
-              for w in range(ncols)]
+    axes_f = [fig.add_subplot(grid[2, i]) for i in range(ncols)]
 
     axis_colors = (("x", "X", "#d62728"), ("y", "Y", "#2ca02c"), ("z", "Z", "#1f77b4"))
     for i, (t, x, y, z) in enumerate(ac):
@@ -1203,7 +1356,7 @@ def plot_log(segments, sample_rate_hz, args, file_label):
             ax_t.plot(t, arr[key], color=col, lw=0.7,
                       label=(label if i == 0 else None))
     mark_labeled = False
-    for i, seg in enumerate(segments):
+    for seg in segments:
         for (idx, flags) in seg.gap_marks:
             kind = []
             if flags & FLAG_OVERFLOW:
@@ -1213,16 +1366,21 @@ def plot_log(segments, sample_rate_hz, args, file_label):
             if not kind:
                 kind.append("дырка")
             ax_t.axvline(idx / float(sample_rate_hz), color="0.35", ls="--", lw=0.9,
-                         label=(None if mark_labeled else "граница участка"))
+                         label=(None if mark_labeled else "граница участка (%s)"
+                                % ", ".join(kind)))
             mark_labeled = True
-    for (t0, t1) in windows:
-        ax_t.axvspan(t0, t1, color="orange", alpha=0.18)
+    for w, (t0, t1) in enumerate(windows):
+        hint = iv_hint[w]
+        tag = " (%.1f Гц)" % hint["f_peak"] if hint is not None else ""
+        ax_t.axvspan(t0, t1, color=iv_colors[w], alpha=0.18,
+                     label="интервал %d: %.3f..%.3f с%s" % (w + 1, t0, t1, tag))
     ax_t.set_xlim(min(a[0][0] for a in ac), max(a[0][-1] for a in ac))
-    ax_t.set_xlabel("t, с (sample_index / эффективная частота)")
     ax_t.set_ylabel("a, g (AC)")
-    ax_t.set_title("Временной ряд: среднее вычтено на участке; пунктир — границы "
-                   "участков, оранжевое — выбранные интервалы")
-    ax_t.legend(loc="upper right", fontsize=8)
+    ax_t.set_title("1. Временной ряд AC (ось X: t, с; среднее вычтено на участке): "
+                   "пунктир — границы участков, полосы — интервалы", fontsize=9)
+    ax_t.xaxis.set_major_locator(MaxNLocator(nbins=10))
+    ax_t.tick_params(labelsize=CL_TICK_LABELSIZE)
+    ax_t.legend(loc="upper right", fontsize=7, ncol=2)
 
     db_band = []
     for (freqs, mag, db, ft) in stfts:
@@ -1231,62 +1389,109 @@ def plot_log(segments, sample_rate_hz, args, file_label):
         db_band.append(db[(freqs >= args.fmin) & (freqs <= args.fmax), :].ravel())
     if db_band:
         all_db = np.concatenate(db_band)
-        vmin = float(np.percentile(all_db, 1))
-        vmax = float(all_db.max())
+        vmin = float(np.percentile(all_db, SPECTRUM_DB_VMIN_PCT))
+        vmax = float(np.percentile(all_db, SPECTRUM_DB_VMAX_PCT))
+        if vmax <= vmin + SPECTRUM_DB_MIN_SPAN:
+            mid = 0.5 * (vmin + vmax)          # перцентили слились: не нулевой разбор
+            vmin = mid - 0.5 * SPECTRUM_DB_MIN_SPAN
+            vmax = mid + 0.5 * SPECTRUM_DB_MIN_SPAN
     else:
         vmin, vmax = -80.0, 0.0
+    im = None
     for (freqs, mag, db, ft) in stfts:
         if mag.shape[1] == 0:
             continue
-        ax_s.imshow(db, extent=(float(ft[0]), float(ft[-1]),
-                                float(freqs[0]), float(freqs[-1])),
-                    aspect="auto", origin="lower", cmap="inferno",
-                    vmin=vmin, vmax=vmax, interpolation="nearest")
+        got = ax_s.imshow(db, extent=(float(ft[0]), float(ft[-1]),
+                                      float(freqs[0]), float(freqs[-1])),
+                          aspect="auto", origin="lower", cmap="inferno",
+                          vmin=vmin, vmax=vmax, interpolation="nearest")
+        if im is None:
+            im = got
     ax_s.set_ylim(args.fmin, args.fmax)
-    ax_s.set_xlabel("t, с")
     ax_s.set_ylabel("f, Гц")
-    ax_s.set_title("Спектрограмма |S| = sqrt(Sx2+Sy2+Sz2), dBg "
-                   "(Hann %d, hop %d)" % (STFT_WIN, STFT_HOP))
-    for si, summ in enumerate(summary):
-        top = max(summ["peaks"].items(), key=lambda kv: kv[1][1])
-        ax_s.axvline(summ["window"][0], color="white", ls=":", lw=0.8)
-        ax_s.axvline(summ["window"][1], color="white", ls=":", lw=0.8)
-        ax_s.annotate("%s %.1f Hz" % (top[0].upper(), top[1][0]),
-                      xy=(0.5 * (summ["window"][0] + summ["window"][1]), top[1][0]),
-                      color="white", fontsize=8, ha="center")
+    ax_s.set_title("2. Спектрограмма |S| = sqrt(Sx2+Sy2+Sz2), dBg (ось X: t, с; Hann %d, "
+                   "hop %d, шкала p%.1f..p%.1f)"
+                   % (STFT_WIN, STFT_HOP, SPECTRUM_DB_VMIN_PCT, SPECTRUM_DB_VMAX_PCT),
+                   fontsize=9)
+    ax_s.xaxis.set_major_locator(MaxNLocator(nbins=10))
+    ax_s.yaxis.set_major_locator(MaxNLocator(nbins=8))
+    ax_s.tick_params(labelsize=CL_TICK_LABELSIZE)
+    if im is not None:
+        cbar = fig.colorbar(im, ax=ax_s, pad=0.01)
+        cbar.set_label("dBg", fontsize=8)
+        cbar.ax.tick_params(labelsize=CL_TICK_LABELSIZE)
+    for w, (t0, t1) in enumerate(windows):
+        ax_s.axvline(t0, color=iv_colors[w], ls="--", lw=1.0)
+        ax_s.axvline(t1, color=iv_colors[w], ls="--", lw=1.0)
+        best = iv_best[w] if w < len(iv_best) else None
+        if best is None and iv_hint[w] is not None:
+            best = (iv_hint[w]["seg"], "band", iv_hint[w]["f_peak"],
+                    iv_hint[w]["strength"])
+        if best is not None:
+            # Метка интервала — в верхней полосе спектрограммы (внутри осей): на кривой
+            # пика или под осью она столкнулась бы с делениями (Docs/04 §4 п.4).
+            ax_s.annotate("%s %.1f Гц" % (best[1].upper(), best[2]),
+                          xy=(0.5 * (t0 + t1), ANNOT_Y_FRAC),
+                          xycoords=("data", "axes fraction"), annotation_clip=True,
+                          ha="center", va="top", color=iv_colors[w], fontsize=8)
 
+    tight = ncols >= 4                      # узкие панели нижнего ряда: компактный текст
+    fs_title = 6 if tight else 8
+    fs_legend = 6 if tight else 7
     for w in range(ncols):
         ax_f = axes_f[w]
-        best_peak = None
-        for (seg_i, (freqs, mags, peaks, length)) in spectra[w] if w < len(spectra) else []:
-            top = max(peaks.items(), key=lambda kv: kv[1][1])
-            for key, label, col in axis_colors:
-                ax_f.plot(freqs, mags[key], color=col, lw=1.0,
-                          label="%s %.1f Hz / %.4f g" % (label, peaks[key][0], peaks[key][1]))
-            ax_f.axvline(top[1][0], color="0.2", ls="--", lw=0.8)
-            if best_peak is None or top[1][1] > best_peak[1][1]:
-                best_peak = (seg_i, top)
-        t0, t1 = windows[w] if w < len(windows) else (0.0, 1.0)
-        if best_peak is not None:
-            ax_f.set_title("БПФ %.3f..%.3f с (участок %d, Hann, nfft >= %d): "
-                           "%s peak %.2f Hz / %.4f g"
-                           % (t0, t1, best_peak[0], ZOOM_NFFT,
-                              best_peak[1][0].upper(), best_peak[1][1][0],
-                              best_peak[1][1][1]))
+        col_iv = iv_colors[w]
+        t0, t1 = windows[w]
+        best = iv_best[w] if w < len(iv_best) else None
+        f_center = best[2] if best is not None else (
+            iv_hint[w]["f_peak"] if iv_hint[w] is not None else None)
+        if f_center is None:
+            lo, hi = args.fmin, args.fmax
         else:
-            ax_f.set_title("БПФ %.3f..%.3f с: данных нет" % (t0, t1))
-        ax_f.set_xlim(args.fmin, args.fmax)
-        ax_f.set_xlabel("f, Гц")
-        ax_f.set_ylabel("|S|, g")
-        ax_f.legend(loc="upper right", fontsize=8)
+            lo = max(args.fmin, f_center - zoom_span)
+            hi = min(args.fmax, f_center + zoom_span)
+            if hi <= lo:
+                lo, hi = args.fmin, args.fmax
+        for (seg_i, (freqs, mags, peaks, length)) in spectra[w]:
+            main = best is not None and seg_i == best[0]
+            for key, label, col in axis_colors:
+                ax_f.plot(freqs, mags[key], color=col, lw=1.0 if main else 0.6,
+                          alpha=1.0 if main else 0.35,
+                          label=((("%s %.1fHz %.4fg" if tight else
+                                   "%s: %.1f Гц / %.4f g")
+                                  % (label, peaks[key][0], peaks[key][1]))
+                                 if main else None))
+        if best is not None:
+            ax_f.axvline(best[2], color="0.2", ls="--", lw=0.9)
+            ax_f.set_title((("3.%d %.1f-%.1fс %.0fГц %.4fg" if tight else
+                             "3.%d %.2f..%.2f с | %s %.2f Гц / %.4f g")
+                            % ((w + 1, t0, t1, best[2], best[3]) if tight else
+                               (w + 1, t0, t1, best[1].upper(), best[2], best[3]))),
+                           color=col_iv, fontsize=fs_title)
+        else:
+            ax_f.set_title("3.%d %.2f..%.2f с: нет данных" % (w + 1, t0, t1),
+                           color=col_iv, fontsize=fs_title)
+        ax_f.set_xlim(lo, hi)
+        ax_f.set_xlabel("f, Гц", fontsize=fs_title)
+        if w == 0:
+            ax_f.set_ylabel("|S|, g")
+        ax_f.xaxis.set_major_locator(MaxNLocator(nbins=4 if tight else CL_TICK_NBINS_X))
+        ax_f.yaxis.set_major_locator(MaxNLocator(nbins=3 if tight else CL_TICK_NBINS_Y))
+        ax_f.tick_params(labelsize=fs_legend)
+        ax_f.legend(loc="upper right", fontsize=fs_legend)
 
-    fig.suptitle("%s: %.3f Гц (эффективная), полоса %.1f..%.1f Гц, ФВЧ %s, участков %d"
+    fig.suptitle("%s: %.3f Гц (эфф.), полоса %.1f..%.1f Гц, ФВЧ %s, участков %d, "
+                 "интервалов %d, зум ±%.0f Гц (Hann, nfft >= %d)"
                  % (file_label, sample_rate_hz, args.fmin, args.fmax,
-                    "выкл" if hp <= 0.0 else "%.2f Гц" % hp, len(segments)))
+                    "выкл" if hp <= 0.0 else "%.2f Гц" % hp, len(segments),
+                    len(windows), zoom_span, ZOOM_NFFT), fontsize=10)
     rc = 0
     if args.plot_out:
         try:
-            fig.savefig(args.plot_out, dpi=PLOT_DPI, bbox_inches="tight")
+            # constrained_layout уже включает заголовки и подписи в границы фигуры;
+            # bbox_inches="tight" пересчитывает компоновку и схлопывает размеры рядов
+            # (UserWarning: constrained_layout not applied).
+            fig.savefig(args.plot_out, dpi=PLOT_DPI)
             print("[PLOT] OK: %s (%d dpi)" % (args.plot_out, PLOT_DPI))
         except OSError as exc:
             print("[PLOT] ERR: не удалось записать %s: %s" % (args.plot_out, exc),
@@ -1494,16 +1699,22 @@ def run_transient_tests():
                        "спектрограммы)" % ([round(p, 2) for p in peaks], want, step_hz),
                        all(abs(p - w) <= step_hz for p, w in zip(peaks, want))))
         times = [(d["t0"], d["t1"]) for d in det]
-        checks.append(("интервалы %s с не пересекаются, каждый >= %.2f с, сильные "
-                       "упорядочены по времени"
-                       % ([("%.2f..%.2f" % tt) for tt in times], ZOOM_MIN_DURATION_S),
+        checks.append(("интервалы %s с не пересекаются, каждый >= %.2f с (устойчивый "
+                       "тест), упорядочены по времени"
+                       % ([("%.2f..%.2f" % tt) for tt in times], TONAL_MIN_DURATION_S),
                        times[0][1] <= times[1][0]
-                       and all((b - a) >= ZOOM_MIN_DURATION_S for (a, b) in times)
+                       and all((b - a) >= TONAL_MIN_DURATION_S for (a, b) in times)
                        and times[0][0] > 0.0
                        and times[0][0] < 4.0 and times[1][0] > 8.0))
         amps = [d["strength"] for d in det]
-        checks.append(("силы интервалов упорядочены: %.4f > %.4f (0.8 g > 0.6 g)"
-                       % (max(amps), min(amps)), max(amps) > min(amps)))
+        scores = [d["tonal_score"] for d in det]
+        checks.append(("вершины интервалов %.4f g > %.4f g (0.8 g > 0.6 g), тональные "
+                       "ранги %s (median(tonal_ratio)*sqrt(t)) все >= %.1f"
+                       % (max(amps), min(amps), [round(s, 1) for s in scores],
+                          TONAL_RATIO_MIN),
+                       max(amps) > min(amps)
+                       and all(s >= TONAL_RATIO_MIN * TONAL_MIN_DURATION_S ** 0.5
+                               for s in scores)))
     return checks
 
 
@@ -1772,10 +1983,195 @@ def run_spike_clip_tests():
     return checks
 
 
+# --- синтетический файл «шок против тона» (Docs/04 §4 п.4) ---
+SW_BLOCKS = 34                    # 23120 сэмплов = 14.45 с при 1600 Гц
+SW_BASE_G = 1.0                   # фон: постоянная 1 g, переменной части нет
+SW_SHOCK_AT_S = 9.0               # сильный короткий широкополосный шок (удар/рука)
+SW_SHOCK_DUR_S = 0.2
+SW_SHOCK_G = 10.0                 # 10 g: на порядки сильнее полезной вибрации
+SW_TONE_G = 0.02                  # устойчивая резонансная вибрация, g ( Docs/04 §4 п.4)
+# (начало с, длительность с, Гц, амплитуда g, ось) — три устойчивых резонанса
+SW_TONES = ((1.0, 3.0, 164.0, SW_TONE_G, "x"), (5.0, 3.0, 227.0, SW_TONE_G, "y"),
+            (11.0, 3.0, 292.0, SW_TONE_G, "z"))
+SW_LCG_A = 1103515245             # детерминированный LCG: шок плоский (белый) по спектру
+SW_LCG_C = 12345
+SW_LCG_M = 0x7FFFFFFF
+SW_TONE_AMP_TOL_G = 0.008         # допуск измерения амплитуды тона 0.02 g
+
+
+def _lcg_uniform(state):
+    """Детерминированный ГПСЧ (Кнут, минимальный цикл): (-1, +1) без numpy, чтобы
+    синтетический шок был одинаковым при каждом запуске самотеста."""
+    state = (SW_LCG_A * state + SW_LCG_C) & SW_LCG_M
+    return state, (state >> 8) / float(1 << 23) - 1.0
+
+
+def build_shock_tone_bytes(lsb_per_g=DEFAULT_LSB_PER_G,
+                           sample_rate_hz=DEFAULT_SAMPLE_RATE_HZ):
+    """Фон 1 g (AC = 0) + три устойчивых тона 0.02 g (164/227/292 Гц по 3 с) + один
+    короткий широкополосный шок 10 g длительностью 0.2 с. Проверяет, что детектор
+    (Docs/04 §4 п.4) берёт тон по ТОНАЛЬНОСТИ, а не по broadband-энергии."""
+    out = bytearray(build_file_header_bytes(lsb_per_g, sample_rate_hz))
+    shock_n0 = int(round(SW_SHOCK_AT_S * sample_rate_hz))
+    shock_n1 = int(round((SW_SHOCK_AT_S + SW_SHOCK_DUR_S) * sample_rate_hz))
+    state = 987654321
+    for seq in range(SW_BLOCKS):
+        samples = []
+        for i in range(MAX_SAMPLES_PER_BLOCK):
+            n = seq * MAX_SAMPLES_PER_BLOCK + i
+            t = n / float(sample_rate_hz)
+            axis = {"x": SW_BASE_G, "y": SW_BASE_G, "z": SW_BASE_G}
+            for (t0, dur, freq, amp, name) in SW_TONES:
+                if t0 <= t < t0 + dur:
+                    axis[name] += amp * math.sin(2.0 * math.pi * freq * t)
+            if shock_n0 <= n < shock_n1:
+                for name in ("x", "y", "z"):
+                    state, r = _lcg_uniform(state)
+                    axis[name] += SW_SHOCK_G * r
+            samples.append((i16(axis["x"] * lsb_per_g), i16(axis["y"] * lsb_per_g),
+                            i16(axis["z"] * lsb_per_g)))
+        out += build_block_bytes(seq, seq * MAX_SAMPLES_PER_BLOCK,
+                                 MAX_SAMPLES_PER_BLOCK, 0, 25, samples)
+    return bytes(out)
+
+
+def run_shock_tone_tests(max_intervals=DEFAULT_MAX_INTERVALS):
+    """Тональное детектирование интервалов (Docs/04 §4 п.4): три резонанса 0.02 g
+    обязаны найтись, а шок 10 g / 0.2 s — НЕТ (его broadband-энергия максимальна).
+    Возвращает (checks, участки, эффективная частота) для графической проверки."""
+    data = build_shock_tone_bytes()
+    warnings = []
+    header = parse_file_header(data, warnings)
+    blocks, stats = parse_blocks(data, warnings)
+    segs = build_segments(blocks, header["lsb_per_g"], [])
+    rate = effective_rate_hz(header, False, [])
+    ac = [segment_arrays(s, rate) for s in segs]
+    stfts = [segment_stft(t, x, y, z, rate, STFT_WIN, STFT_HOP, hp_hz=DEFAULT_HP_HZ)
+             for (t, x, y, z) in ac]
+    det = detect_vibration_intervals(stfts, rate, DEFAULT_FMIN_HZ, DEFAULT_FMAX_HZ,
+                                     hp_hz=DEFAULT_HP_HZ, max_intervals=max_intervals)
+    checks = []
+    half_win = STFT_WIN / rate / 2.0
+    shock_lo = SW_SHOCK_AT_S - half_win
+    shock_hi = SW_SHOCK_AT_S + SW_SHOCK_DUR_S + half_win
+    checks.append(("шок %d g / %.1f с + %d тона по %.2f g: участков %d, подозрительных "
+                   "%d, сэмплов %d"
+                   % (int(SW_SHOCK_G), SW_SHOCK_DUR_S, len(SW_TONES), SW_TONE_G,
+                      len(segs), stats["suspicious"], stats["samples"]),
+                   len(segs) == 1 and stats["suspicious"] == 0 and stats["corrupt"] == 0
+                   and stats["samples"] == SW_BLOCKS * MAX_SAMPLES_PER_BLOCK))
+    checks.append(("тональных интервалов найдено %d (ожид. %d при --max-intervals %d)"
+                   % (len(det), len(SW_TONES), max_intervals),
+                   len(det) == len(SW_TONES)))
+    hits = [d for d in det if d["t0"] < shock_hi and d["t1"] > shock_lo]
+    checks.append(("шок %.2f..%.2f с НЕ выбран интервалом (пересечений %d из %d)"
+                   % (SW_SHOCK_AT_S, SW_SHOCK_AT_S + SW_SHOCK_DUR_S, len(hits), len(det)),
+                   not hits))
+    step_hz = rate / float(STFT_WIN)
+    got = sorted(d["f_peak"] for d in det)
+    want = sorted(t[2] for t in SW_TONES)
+    checks.append(("частоты интервалов %s Гц (ожид. %s, допуск %.2f Гц = бин "
+                   "спектрограммы)" % ([round(g, 2) for g in got], want, step_hz),
+                   len(got) == len(want)
+                   and all(abs(a - b) <= step_hz for a, b in zip(got, want))))
+    durs = [round(d["duration"], 2) for d in det]
+    checks.append(("все интервалы устойчивые: длительности %s с (каждая >= %.1f с) и "
+                   "не пересекаются" % (durs, TONAL_MIN_DURATION_S),
+                   all(d["duration"] >= TONAL_MIN_DURATION_S for d in det)
+                   and all(det[i]["t1"] <= det[i + 1]["t0"] for i in range(len(det) - 1))))
+    amps = [round(d["strength"], 4) for d in det]
+    scores = [round(d["tonal_score"], 1) for d in det]
+    ratios = [round(d["tonal_ratio"], 1) for d in det]
+    checks.append(("вершины тональных интервалов %s g (~%.2f g, допуск %.3f g), "
+                   "тональность (медиана кадра) %s (>= %.1f), ранги %s"
+                   % (amps, SW_TONE_G, SW_TONE_AMP_TOL_G, ratios, TONAL_RATIO_MIN, scores),
+                   len(det) == len(SW_TONES)
+                   and all(abs(a - SW_TONE_G) <= SW_TONE_AMP_TOL_G for a in amps)
+                   and all(r >= TONAL_RATIO_MIN for r in ratios)))
+    # Доказательство смысла замены: прежний ранг по broadband-энергии выбрал бы ШОК.
+    max_energy = 0.0
+    max_energy_t = 0.0
+    tone_energy_max = 0.0
+    for (freqs, mag, db, ft) in stfts:
+        band = (freqs >= DEFAULT_FMIN_HZ) & (freqs <= DEFAULT_FMAX_HZ)
+        energy = (mag[band, :] ** 2).sum(axis=0)
+        k = int(np.argmax(energy))
+        if energy[k] > max_energy:
+            max_energy = float(energy[k])
+            max_energy_t = float(ft[k])
+        for (t0, dur, freq, amp, name) in SW_TONES:
+            sel = (ft >= t0) & (ft < t0 + dur)
+            if np.any(sel):
+                tone_energy_max = max(tone_energy_max, float(energy[sel].max()))
+    in_shock = shock_lo <= max_energy_t <= shock_hi
+    checks.append(("прежний ранг по энергии ослеплен: максимальная энергия кадра "
+                   "%.1f g^2 при t=%.3f с (окно шока %.2f..%.2f с: %s), у тонов максимум "
+                   "%.4f g^2, т.е. шок сильнее тонов в %.0f раз"
+                   % (max_energy, max_energy_t, shock_lo, shock_hi, in_shock,
+                      tone_energy_max,
+                      (max_energy / tone_energy_max) if tone_energy_max > 0.0 else 0.0),
+                   in_shock and max_energy > 100.0 * tone_energy_max))
+    return checks, segs, rate
+
+
+BE_DUR_S = 6.0                   # длительность синтетического spectra-теста, с
+BE_TAIL_G = 0.05                 # амплитуда монотонного хвоста 1/f на границе полосы
+BE_TONE_HZ = 120.0               # резонансная линия внутри полосы (эталон)
+BE_TONE_G = 0.02
+
+
+def _fake_stft_entry(sample_rate_hz, tail_only):
+    """Спектрограмма без файла: монотонный хвост 1/f (вершина на границе полосы) плюс,
+    если tail_only=False, узкая резонансная линия BE_TONE_HZ внутри полосы."""
+    nfreq = int(sample_rate_hz / 2) + 1
+    freqs = np.linspace(0.0, sample_rate_hz / 2.0, nfreq)
+    nframes = int(BE_DUR_S * sample_rate_hz / STFT_HOP)
+    ft = ((np.arange(nframes) * STFT_HOP + STFT_WIN // 2) / float(sample_rate_hz))
+    mag = np.zeros((nfreq, nframes))
+    nz = freqs > 0.0
+    mag[nz, :] = BE_TAIL_G / freqs[nz][:, None]      # 1/f: максимум на нижней границе
+    if not tail_only:
+        k = int(np.argmin(np.abs(freqs - BE_TONE_HZ)))
+        sel = (ft >= 1.0) & (ft <= 4.0)
+        mag[k, sel] = BE_TONE_G
+    db = 20.0 * np.log10(np.maximum(mag, 1e-9))
+    return (freqs, mag, db, ft)
+
+
+def run_band_edge_tests():
+    """Отбраковка вершины на границе полосы (Docs/04 §4 п.4): хвост утечки к низким
+    частотам не должен выдаваться за резонансный интервал, а линия внутри полосы —
+    должна находиться."""
+    rate = float(DEFAULT_SAMPLE_RATE_HZ)
+    checks = []
+    det_tail = detect_vibration_intervals([_fake_stft_entry(rate, True)], rate,
+                                          DEFAULT_FMIN_HZ, DEFAULT_FMAX_HZ,
+                                          hp_hz=DEFAULT_HP_HZ)
+    checks.append(("только хвост 1/f (%.3f g/f): интервалов %d (ожид. 0 — вершина на "
+                   "границе %.1f Гц отбракована, молчание запрещено)"
+                   % (BE_TAIL_G, len(det_tail), DEFAULT_FMIN_HZ), len(det_tail) == 0))
+    det_mix = detect_vibration_intervals([_fake_stft_entry(rate, False)], rate,
+                                         DEFAULT_FMIN_HZ, DEFAULT_FMAX_HZ,
+                                         hp_hz=DEFAULT_HP_HZ)
+    ok = (len(det_mix) == 1 and abs(det_mix[0]["f_peak"] - BE_TONE_HZ)
+          <= rate / float(STFT_WIN) and 1.0 <= det_mix[0]["t0"] and
+          det_mix[0]["t1"] <= 4.5)
+    checks.append(("хвост 1/f + линия %.1f Гц: интервалов %d, пик %s Гц, окно %s с "
+                   "(ожид. 1 интервал на %.1f Гц в окне 1..4 с)"
+                   % (BE_TONE_HZ, len(det_mix),
+                      [round(d["f_peak"], 2) for d in det_mix],
+                      [("%.2f..%.2f" % (d["t0"], d["t1"])) for d in det_mix],
+                      BE_TONE_HZ), ok))
+    return checks
+
+
 def run_self_test(args):
     """Docs/04 §4 + Action 2: синтетический VLOG v1 -> проверка отката заголовка,
     resync после битого блока, дырки sample_index, разбиения участков и БПФ,
-    новых полей заголовка @0x20/@0x24, ФВЧ, насыщения и SPI slew."""
+    новых полей заголовка @0x20/@0x24, ФВЧ, насыщения и SPI slew, тонального
+    авто-выбора интервалов (шок 10 g / 0.2 s против трёх резонансов 0.02 g) и
+    3-рядного графика (верх — время, середина — спектрограмма, низ — зум-БПФ
+    каждого интервала рядом)."""
     if np is None:
         print("[SELF-TEST] ERR: numpy обязателен для проверки БПФ: pip install numpy",
               file=sys.stderr)
@@ -1909,17 +2305,26 @@ def run_self_test(args):
     checks.extend(run_measured_odr_tests())
     checks.extend(run_drift_tests())
     checks.extend(run_spike_clip_tests())
+    sw_checks, sw_segs, sw_rate = run_shock_tone_tests(args.max_intervals)
+    checks.extend(sw_checks)
+    checks.extend(run_band_edge_tests())
 
     if np is not None and matplotlib_available():
         from types import SimpleNamespace
+
+        def plot_args(**kw):
+            base = dict(plot=False, plot_out=None, t_start=None, t_end=None,
+                        fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ, hp_hz=args.hp_hz,
+                        max_intervals=args.max_intervals, zoom_span=args.zoom_span)
+            base.update(kw)
+            return SimpleNamespace(**base)
+
         with tempfile.TemporaryDirectory() as tmp:
             png = os.path.join(tmp, "self_test.png")
-            manual = SimpleNamespace(plot=False, plot_out=png, t_start=1.0, t_end=4.0,
-                                     fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ,
-                                     hp_hz=args.hp_hz)
+            manual = plot_args(plot_out=png, t_start=1.0, t_end=4.0)
             rc, summ = plot_log(segments, eff_rate, manual, "SELF-TEST (ручное окно)")
             size = os.path.getsize(png) if os.path.exists(png) else 0
-            checks.append(("3-панельный PNG через --plot-out (бэкенд Agg, %d dpi): "
+            checks.append(("3-рядный PNG через --plot-out (бэкенд Agg, %d dpi): "
                            "%d Б, окно 1.000..4.000 с, интервалов %d"
                            % (PLOT_DPI, size, len(summ)),
                            rc == 0 and size > 1000 and len(summ) == 1))
@@ -1932,17 +2337,31 @@ def run_self_test(args):
                                and abs(pk[0] - ST_SINE_HZ) <= 1.0
                                and abs(pk[1] - ST_AMP_X_G) <= 0.05))
             png2 = os.path.join(tmp, "self_test_auto.png")
-            auto = SimpleNamespace(plot=False, plot_out=png2, t_start=None, t_end=None,
-                                   fmin=DEFAULT_FMIN_HZ, fmax=DEFAULT_FMAX_HZ,
-                                   hp_hz=args.hp_hz)
+            auto = plot_args(plot_out=png2)
             rc2, summ2 = plot_log(segments, eff_rate, auto, "SELF-TEST (авто-интервалы)")
             size2 = os.path.getsize(png2) if os.path.exists(png2) else 0
-            checks.append(("авто-выбор интервалов (без --t-start/--t-end): выбрано %d, "
-                           "PNG %d Б" % (len(summ2), size2),
-                           rc2 == 0 and size2 > 1000 and 1 <= len(summ2) <= ZOOM_MAX_INTERVALS))
-            bad = SimpleNamespace(plot=False, plot_out=os.path.join(tmp, "x.png"),
-                                  t_start=5.0, t_end=2.0, fmin=DEFAULT_FMIN_HZ,
-                                  fmax=DEFAULT_FMAX_HZ, hp_hz=args.hp_hz)
+            checks.append(("авто-выбор тональных интервалов (без --t-start/--t-end): "
+                           "выбрано %d (<= --max-intervals %d), PNG %d Б"
+                           % (len(summ2), args.max_intervals, size2),
+                           rc2 == 0 and size2 > 1000
+                           and 1 <= len(summ2) <= args.max_intervals))
+            png3 = os.path.join(tmp, "self_test_shock_tone.png")
+            rc4, summ4 = plot_log(sw_segs, sw_rate, plot_args(plot_out=png3),
+                                  "SELF-TEST (шок 10 g / 0.2 s + 3 тона 0.02 g)")
+            size4 = os.path.getsize(png3) if os.path.exists(png3) else 0
+            tops = []
+            for s in summ4:
+                top = max(s["peaks"].items(), key=lambda kv: kv[1][1])
+                tops.append((top[0].upper(), round(top[1][0], 2), round(top[1][1], 4)))
+            freq_ok = len(tops) == len(SW_TONES) and all(
+                min(abs(f - t[2]) for t in SW_TONES) <= 2.0 for (_, f, _) in tops)
+            amp_ok = all(abs(a - SW_TONE_G) <= 0.006 for (_, _, a) in tops)
+            checks.append(("нижний ряд рендерит %d зум-БПФ рядом (±%.0f Гц вокруг пика): "
+                           "PNG %d Б, пики %s (ожид. %s Гц при %.2f g)"
+                           % (len(SW_TONES), args.zoom_span, size4, tops,
+                              [t[2] for t in SW_TONES], SW_TONE_G),
+                           rc4 == 0 and size4 > 1000 and freq_ok and amp_ok))
+            bad = plot_args(plot_out=os.path.join(tmp, "x.png"), t_start=5.0, t_end=2.0)
             rc3, _ = plot_log(segments, eff_rate, bad, "SELF-TEST (ошибка окна)")
             checks.append(("некорректная пара --t-start/--t-end (5.0 > 2.0) отклонена "
                            "с понятной ошибкой, код возврата 1", rc3 == 1))
@@ -1996,8 +2415,17 @@ def main(argv=None):
     ap.add_argument("--plot", action="store_true",
                     help="окно matplotlib (plt.show()); требует matplotlib")
     ap.add_argument("--plot-out", metavar="PATH",
-                    help="сохранить 3-панельный PNG (Docs/04 §4 п.4, %d dpi, "
-                         "bbox_inches=tight)" % PLOT_DPI)
+                    help="сохранить 3-рядный PNG (Docs/04 §4 п.4, %d dpi)" % PLOT_DPI)
+    ap.add_argument("--max-intervals", type=int, metavar="N",
+                    default=DEFAULT_MAX_INTERVALS,
+                    help="авто-выбор: сколько ТОНАЛЬНЫХ интервалов искать и рисовать "
+                         "в нижнем ряду рядами (Docs/04 §4 п.4); умолч. %d, допустимо "
+                         "%d..%d" % (DEFAULT_MAX_INTERVALS, MAX_INTERVALS_MIN,
+                                     MAX_INTERVALS_MAX))
+    ap.add_argument("--zoom-span", type=float, metavar="HZ", default=DEFAULT_ZOOM_SPAN_HZ,
+                    help="полуширина зума нижней панели вокруг пика: ось f в "
+                         "[peak-HZ, peak+HZ] внутри [fmin, fmax] (Docs/04 §4 п.4); "
+                         "умолч. %.1f Гц" % DEFAULT_ZOOM_SPAN_HZ)
     ap.add_argument("--t-start", type=float, metavar="SEC",
                     help="начало окна высокоразрешающего БПФ, с от старта записи")
     ap.add_argument("--t-end", type=float, metavar="SEC",
@@ -2020,6 +2448,14 @@ def main(argv=None):
         ap.error("--hp-hz не может быть отрицательным (0 = ФВЧ выключен)")
     if args.spike_lsb < 0:
         ap.error("--spike-lsb не может быть отрицательным (0 = детектор выключен)")
+    if not (MAX_INTERVALS_MIN <= args.max_intervals <= MAX_INTERVALS_MAX):
+        ap.error("--max-intervals обязан быть в %d..%d (Docs/04 §4 п.4)"
+                 % (MAX_INTERVALS_MIN, MAX_INTERVALS_MAX))
+    if args.zoom_span <= 0.0:
+        ap.error("--zoom-span обязан быть положительным (полуширина зума, Гц)")
+    if args.zoom_span > args.fmax - args.fmin:
+        ap.error("--zoom-span %.1f Гц >= ширины полосы --fmax---fmin (%.1f Гц): "
+                 "зум вне отображаемой полосы" % (args.zoom_span, args.fmax - args.fmin))
     if args.self_test:
         return run_self_test(args)
     if not args.file:
